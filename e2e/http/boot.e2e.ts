@@ -25,8 +25,8 @@ import {
   userRow,
 } from "./core-helpers";
 
-/** What both servers must agree the schema is: generated from the Bun server's table definitions. */
-const schema = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "src", "server-rs", "schema.json"), "utf8")) as {
+/** The schema the server creates. */
+const schema = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "src", "server", "schema.json"), "utf8")) as {
   schemaHash: string;
   maintenanceHash: string;
   tables: { name: string; columns: [string, string][] }[];
@@ -71,17 +71,17 @@ const bothMarkers = (server: TestServer) =>
     { what: "the maintenance marker of this boot", timeoutMs: 30_000 }
   );
 
-describe("SECRET in production", () => {
+describe("SECRET", () => {
   test.each([
     ["unset", undefined],
     ["empty", ""],
     ["only whitespace", "   "],
-    ["the development fallback", "secret"],
+    ["the former development fallback", "secret"],
     ["the value in .env.example's history", "inbox"],
     ["a published value with spaces around it", "  secret "],
     ["a published value with a line break after it", "inbox\n"],
   ])("the server refuses to boot when it is %s", async (_label, SECRET) => {
-    const { exitCode } = await bootExpectingExit({ production: true, env: { SECRET } });
+    const { exitCode } = await bootExpectingExit({ env: { SECRET } });
     expect(exitCode).toBe(1);
   }, BOOT_TIMEOUT);
 
@@ -91,32 +91,11 @@ describe("SECRET in production", () => {
     ["a published value with something added", "secret1"],
     ["long", "a-private-value-of-a-good-length-0123456789"],
   ])("the server boots, and signs with it, when it is %s", async (_label, SECRET) => {
-    await withServer({ production: true, env: { SECRET } }, async (server) => {
+    await withServer({ env: { SECRET } }, async (server) => {
       const client = server.client();
       await client.login("admin", ADMIN_PASSWORD);
       expect(decodeURIComponent(client.cookies.get("connect.sid")!)).toBe(signSessionId(sessionIdOf(client), SECRET));
     });
-  }, BOOT_TIMEOUT);
-
-  test("outside production none of these stop the boot", async () => {
-    for (const SECRET of [undefined, "secret", "inbox"]) {
-      await withServer({ env: { SECRET } }, async (server) => {
-        expect((await server.client().get("/api/ping")).status).toBe(200);
-      });
-    }
-  }, BOOT_TIMEOUT);
-
-  test("only NODE_ENV=production is the production posture", async () => {
-    for (const NODE_ENV of ["Production", "prod", "development", "test", ""]) {
-      await withServer({ env: { NODE_ENV, SECRET: undefined } }, async (server) => {
-        const result = await server.client().get("/api/ping");
-        expect({ NODE_ENV, status: result.status, hsts: result.headers.get("strict-transport-security") }).toEqual({
-          NODE_ENV,
-          status: 200,
-          hsts: null,
-        });
-      });
-    }
   }, BOOT_TIMEOUT);
 });
 
@@ -139,7 +118,8 @@ describe("accounts at boot", () => {
   test("warns at each boot while no account owns EMAIL_DOMAIN, and stops once one does", async () => {
     const WARNING = "No account owns mail.test, so mail to *@mail.test is refused.";
     await withServer({ seedAdmin: false }, async (server) => {
-      const count = () => server.logs().split(WARNING).length - 1;
+      const count = () =>
+        server.logEntries().filter((entry) => entry.level === "warn" && entry.message.includes(WARNING)).length;
       expect(count()).toBe(1);
       await server.restart();
       expect(count()).toBe(2);
@@ -339,7 +319,7 @@ describe("stopping and starting", () => {
   test("a graceful stop lets a request that is being answered finish", async () => {
     await withServer({}, async (server) => {
       // Health probes every mail port, which takes long enough to overlap the signal.
-      const pending = Array.from({ length: 5 }, () => fetch(`${server.url}/api/health`).then((response) => response.status));
+      const pending = Array.from({ length: 5 }, () => server.client().get("/api/health").then((response) => response.status));
       const exited = server.kill("SIGTERM");
       const statuses = await Promise.allSettled(pending);
       expect(await exited).toBe(0);
@@ -364,10 +344,13 @@ describe("stopping and starting", () => {
 
   test("the rate limits do not survive a restart", async () => {
     await withServer({}, async (server) => {
-      for (let i = 0; i < 5; i++) await server.client().post("/api/users/login", { username: "admin", password: "wrong" });
-      expect((await server.client().post("/api/users/login", { username: "admin", password: ADMIN_PASSWORD })).status).toBe(429);
+      // One client, so one address and one count.
+      const client = server.client();
+      const login = (password: string) => client.post("/api/users/login", { username: "admin", password });
+      for (let i = 0; i < 5; i++) await login("wrong");
+      expect((await login(ADMIN_PASSWORD)).status).toBe(429);
       await server.restart();
-      expect(await canLogin(server, "admin", ADMIN_PASSWORD)).toBe(true);
+      expect((await login(ADMIN_PASSWORD)).body.status).toBe("success");
     });
   }, BOOT_TIMEOUT);
 });

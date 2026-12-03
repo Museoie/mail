@@ -1,4 +1,4 @@
-import type { DomainsGetResponse } from "server";
+import type { DomainsGetResponse } from "client/common";
 import { call } from "./call";
 
 export const domainsUrl = "/api/domains";

@@ -4,21 +4,11 @@ import os from "os";
 import path from "path";
 import type { Subprocess } from "bun";
 
-import {
-  BUN_ENTRY,
-  CLIENT_DIR,
-  DOMAIN,
-  IMPL,
-  POSTGRES,
-  REPO_ROOT,
-  RUST_BINARY,
-  STREAM_LOGS,
-  type ServerImpl,
-} from "./config";
-import { ApiClient, type ClientOptions } from "./client";
-import { freePorts, hasIpv6, sleep } from "./net";
+import { CLIENT_DIR, DOMAIN, POSTGRES, REPO_ROOT, SERVER_BINARY, STREAM_LOGS } from "./config";
+import { ApiClient, checkResponse, HeaderPolicyError, type ClientOptions } from "./client";
+import { freePorts, sleep } from "./net";
 import { createTestDatabase, type TestDatabase } from "./postgres";
-import { startAlarmStub, startMailgunStub, type AlarmStub, type MailgunStub } from "./stubs";
+import { acceptMailgunKey, startAlarmStub, startMailgunStub, type AlarmStub, type MailgunStub } from "./stubs";
 import { generateCertificate, type TestCertificate } from "./tls";
 import { seedAdmin } from "./fixtures";
 
@@ -30,12 +20,6 @@ export interface ServerOptions {
   env?: Record<string, string | undefined>;
   /** Give the server a certificate, so its TLS and STARTTLS listeners open. */
   tls?: boolean;
-  /**
-   * Run with `NODE_ENV=production` and a private `SECRET`: secure cookies,
-   * HSTS, and forwarding headers believed from loopback, which lets a test
-   * name its own client address with `X-Forwarded-For`.
-   */
-  production?: boolean;
   /** How long to wait for every listener to come up. */
   startupTimeoutMs?: number;
   /**
@@ -56,12 +40,10 @@ export interface ServerPorts {
 
 /** One running server under test, with everything a test needs to drive it. */
 export interface TestServer {
-  impl: ServerImpl;
   /** `http://127.0.0.1:<port>` */
   url: string;
   ports: ServerPorts;
   domain: string;
-  production: boolean;
   /** The environment the server process was started with. */
   env: Record<string, string>;
   /** The server's working directory; `attachments/` is created under it. */
@@ -74,6 +56,8 @@ export interface TestServer {
   client(options?: ClientOptions): ApiClient;
   /** Everything the server has written to stdout and stderr so far. */
   logs(): string;
+  /** The log entries among {@link logs}: each line that is a JSON object. */
+  logEntries(): LogEntry[];
   /** Stops the process and starts it again on the same database, ports and directory. */
   restart(env?: Record<string, string | undefined>): Promise<void>;
   /** Stops the process without dropping anything; `restart` brings it back. */
@@ -81,6 +65,26 @@ export interface TestServer {
   /** Stops the server and removes its database, stubs and working directory. */
   stop(): Promise<void>;
 }
+
+/** One line the server's logger writes. */
+export interface LogEntry {
+  timestamp: string;
+  level: "debug" | "info" | "warn" | "error";
+  message: string;
+  context?: Record<string, unknown>;
+  error?: { message: string };
+}
+
+/** The lines of `output` that are JSON objects, as the logger writes them; anything else is skipped. */
+export const parseLogEntries = (output: string): LogEntry[] =>
+  output.split("\n").flatMap((line) => {
+    if (!line.startsWith("{")) return [];
+    try {
+      return [JSON.parse(line) as LogEntry];
+    } catch {
+      return [];
+    }
+  });
 
 const live = new Set<Subprocess>();
 process.on("exit", () => {
@@ -96,20 +100,14 @@ const baseEnv = (): Record<string, string> => {
   return env;
 };
 
-const command = async (): Promise<string[]> => {
-  if (IMPL === "rust") {
-    if (!fs.existsSync(RUST_BINARY)) {
-      throw new Error(
-        `The Rust server binary is missing at ${RUST_BINARY}. Build it with ` +
-          "`bun run test:e2e:rust`, or point MAIL_E2E_RUST_BIN at one."
-      );
-    }
-    return [RUST_BINARY];
+const command = (): string[] => {
+  if (!fs.existsSync(SERVER_BINARY)) {
+    throw new Error(
+      `The server binary is missing at ${SERVER_BINARY}. Build it with ` +
+        "`bun run test:e2e`, or point MAIL_E2E_SERVER_BIN at one."
+    );
   }
-  const preload = (await hasIpv6())
-    ? []
-    : ["--preload", path.join(import.meta.dir, "ipv4-listen.preload.ts")];
-  return [process.execPath, ...preload, BUN_ENTRY];
+  return [SERVER_BINARY];
 };
 
 const pump = async (stream: ReadableStream<Uint8Array>, sink: string[], label: string) => {
@@ -142,34 +140,42 @@ const launch = async ({
   failFastOnPortClash,
 }: Launch): Promise<Subprocess> => {
   const from = output.length;
-  const child = Bun.spawn(await command(), { cwd, env, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+  const child = Bun.spawn(command(), { cwd, env, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
   live.add(child);
-  void pump(child.stdout as ReadableStream<Uint8Array>, output, IMPL);
-  void pump(child.stderr as ReadableStream<Uint8Array>, output, IMPL);
+  void pump(child.stdout as ReadableStream<Uint8Array>, output, "server");
+  void pump(child.stderr as ReadableStream<Uint8Array>, output, "server");
   void child.exited.then(() => live.delete(child));
 
   const deadline = Date.now() + startupTimeoutMs;
   for (;;) {
     if (child.exitCode !== null) {
-      throw new Error(`The ${IMPL} server exited with ${child.exitCode} during startup:\n${output.join("")}`);
+      throw new Error(`The server exited with ${child.exitCode} during startup:\n${output.join("")}`);
     }
     try {
       // /api/health is 200 only once the database answers and every mail
-      // listener the configuration calls for accepts a connection.
-      const response = await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(5000) });
+      // listener the configuration calls for accepts a connection. Its
+      // answers on the way are held to the header policy too.
+      const health = `${url}/api/health`;
+      const response = await fetch(health, { signal: AbortSignal.timeout(5000) });
+      await checkResponse({ url: health }, response);
       await response.arrayBuffer();
       if (response.status === 200) return child;
-    } catch {
+    } catch (error) {
+      if (error instanceof HeaderPolicyError) {
+        child.kill("SIGKILL");
+        await child.exited;
+        throw error;
+      }
       // Not listening yet.
     }
     if (failFastOnPortClash && isPortClash(output.slice(from).join(""))) {
       child.kill("SIGKILL");
       await child.exited;
-      throw new Error(`The ${IMPL} server could not bind one of its ports:\n${output.slice(from).join("")}`);
+      throw new Error(`The server could not bind one of its ports:\n${output.slice(from).join("")}`);
     }
     if (Date.now() > deadline) {
       child.kill("SIGKILL");
-      throw new Error(`The ${IMPL} server was not healthy after ${startupTimeoutMs}ms:\n${output.join("")}`);
+      throw new Error(`The server was not healthy after ${startupTimeoutMs}ms:\n${output.join("")}`);
     }
     await sleep(50);
   }
@@ -220,26 +226,24 @@ const buildEnv = (
     MAILGUN_KEY,
     MAILGUN_URL: mailgun.url,
     DISCORD_ALARM_WEBHOOK: alarms.url,
-    // The Rust server reads where the built client lives; the Bun server
-    // resolves the same directory from its own source location.
     CLIENT_DIR,
+    // The server refuses to boot without a private one.
+    SECRET: crypto.randomBytes(36).toString("base64"),
   };
   if (certificate) {
     env.SSL_CERTIFICATE = certificate.certPath;
     env.SSL_CERTIFICATE_KEY = certificate.keyPath;
   }
-  if (options.production) {
-    env.NODE_ENV = "production";
-    env.SECRET = crypto.randomBytes(36).toString("base64");
-  }
   Object.assign(env, options.env ?? {});
+  // Mailgun takes the key of the account it serves: the stub this server is pointed at takes this server's key.
+  acceptMailgunKey(env.MAILGUN_URL, env.MAILGUN_KEY);
   return Object.fromEntries(
     Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined)
   );
 };
 
 /**
- * Boots the server under test (Bun or Rust, per `MAIL_E2E_SERVER`) on its own
+ * Boots the server under test on its own
  * empty database, free ports and working directory, with Mailgun and the
  * alarm webhook stubbed. Resolves once `/api/health` reports every listener up.
  *
@@ -290,11 +294,9 @@ export const startServer = async (options: ServerOptions = {}): Promise<TestServ
   }
 
   const server: TestServer = {
-    impl: IMPL,
     url,
     ports,
     domain: env.EMAIL_DOMAIN ?? "mydomain",
-    production: env.NODE_ENV === "production",
     env,
     cwd,
     db,
@@ -303,6 +305,7 @@ export const startServer = async (options: ServerOptions = {}): Promise<TestServ
     certificate,
     client: (clientOptions) => new ApiClient(server, clientOptions),
     logs: () => output.join(""),
+    logEntries: () => parseLogEntries(output.join("")),
     kill: (signal) => terminate(child, signal),
     restart: async (overrides = {}) => {
       await terminate(child);
@@ -311,7 +314,7 @@ export const startServer = async (options: ServerOptions = {}): Promise<TestServ
         Object.entries(next).filter((entry): entry is [string, string] => entry[1] !== undefined)
       );
       server.env = env;
-      server.production = env.NODE_ENV === "production";
+      acceptMailgunKey(env.MAILGUN_URL, env.MAILGUN_KEY);
       child = await launch({ env, cwd, url, startupTimeoutMs, output });
     },
     stop: async () => {
@@ -351,11 +354,11 @@ export const bootExpectingExit = async (
   const alarms = startAlarmStub();
   const env = buildEnv(options, { ports, db, mailgun, alarms });
   const output: string[] = [];
-  const child = Bun.spawn(await command(), { cwd, env, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+  const child = Bun.spawn(command(), { cwd, env, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
   live.add(child);
   const pumps = [
-    pump(child.stdout as ReadableStream<Uint8Array>, output, IMPL),
-    pump(child.stderr as ReadableStream<Uint8Array>, output, IMPL),
+    pump(child.stdout as ReadableStream<Uint8Array>, output, "server"),
+    pump(child.stderr as ReadableStream<Uint8Array>, output, "server"),
   ];
   const exitCode = await Promise.race([child.exited, sleep(waitMs).then(() => null)]);
   if (exitCode === null) child.kill("SIGKILL");

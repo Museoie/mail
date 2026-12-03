@@ -1,5 +1,4 @@
-import { Account } from "common";
-import { AccountsGetResponse } from "server";
+import { Account, AccountsGetResponse } from "client/common";
 import { Category } from "client";
 
 /**

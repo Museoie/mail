@@ -1,4 +1,4 @@
-import { MailHeaderData } from "common";
+import { MailHeaderData } from "client/common";
 import { isOnDomains } from "client";
 import {
   IsOwnAddress,
@@ -8,7 +8,7 @@ import {
   linkedIds,
   matchesBySubject,
   normalizeSubject
-} from "common";
+} from "client/common";
 
 /**
  * One row of a folder list: the messages of one conversation that are in
@@ -43,9 +43,10 @@ export const ownAddressesFor = (domains: string[]): IsOwnAddress => (address) =>
 
 /**
  * Groups a list into conversations by the same rules as the conversation
- * page (common/threading.ts): thread headers link messages, and header-less
- * messages are matched by subject and a shared correspondent. Conversations
- * come in the order of their newest message, as the list is (newest first).
+ * page (`src/server/src/mails/threading.rs`): thread headers link messages,
+ * and header-less messages are matched by subject and a shared
+ * correspondent. Conversations come in the order of their newest message,
+ * as the list is (newest first).
  */
 export const groupConversations = (
   mails: MailHeaderData[],

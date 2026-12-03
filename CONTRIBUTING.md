@@ -3,19 +3,22 @@
 ## Development Setup
 
 1. Clone the repository
-2. Copy `.env.example` to `.env.local` (gitignored)
+2. Copy `.env.example` to `.env.local` (gitignored) and set `SECRET` in it (`openssl rand -base64 32`)
 3. Run `bun install`
-4. Run `bun run dev`
+4. Run `bun --env-file=.env.local run dev`
 
 ## Testing
 
 Run tests with:
 ```bash
-bun test
+bun test                       # the web client and the scripts
+cd src/server && cargo test    # the server
 ```
 
-The black-box suite in `e2e/` runs the same tests against the Bun server and
-the Rust server (`src/server-rs`); it needs a local PostgreSQL. See
+The black-box suite in `e2e/` runs against the server (`src/server`); it
+needs a local PostgreSQL. Besides each test's assertions, it checks every
+HTTP answer against the server's header policy and every request the server
+makes to an outside service against that service's rules. See
 `e2e/README.md`:
 ```bash
 bun run test:e2e
@@ -89,10 +92,10 @@ Before committing, verify:
 
 Required for full functionality:
 - `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DATABASE` — PostgreSQL connection
-- `SECRET` — Express session secret
+- `SECRET` — Signs session cookies; the server refuses to boot without a private one
 - `EMAIL_DOMAIN` — The served zone: each account receives mail at `*@<username>.<EMAIL_DOMAIN>`
 
-Accounts are created with `bun run user create <username>` (without single sign-on), or `bun ./build/cli/user.js create <username>` from the built files, as in the Docker image; nothing creates one at boot. `bun run build-server` bundles both the server and that script.
+Accounts are created with `bun run user create <username>` (without single sign-on), or `bun ./build/cli/user.js create <username>` from the built files, as in the Docker image; nothing creates one at boot. `bun run build-cli` bundles that script.
 
 Optional:
 - `APP_HOSTNAME` — Server hostname for IMAP/SMTP TLS (falls back to `EMAIL_DOMAIN`)

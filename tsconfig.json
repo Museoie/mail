@@ -21,16 +21,11 @@
     "baseUrl": "./src",
     "paths": {
       "client": ["./client"],
-      "client/*": ["./client/*"],
-      "server": ["./server"],
-      "server/*": ["./server/*"],
-      "common": ["./common"],
-      "common/*": ["./common/*"],
-      "test-helpers": ["../scripts/test-helpers.ts"]
+      "client/*": ["./client/*"]
     },
     "types": ["bun-types"]
   },
-  "include": ["src"],
+  "include": ["src", "scripts"],
   "exclude": ["**/*.test.ts", "**/*.test.tsx"],
   "references": [{ "path": "./tsconfig.node.json" }]
 }

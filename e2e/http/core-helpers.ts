@@ -15,6 +15,7 @@ import {
   type ServerOptions,
   type TestServer,
 } from "../harness";
+import { ANSWER_RULES, SECURITY_HEADERS } from "../harness/header-policy";
 
 const PORT_TAKEN = /EADDRINUSE|address already in use/i;
 
@@ -49,19 +50,18 @@ export const startServer = async (options: ServerOptions = {}): Promise<TestServ
   return server;
 };
 
-export const CONTENT_SECURITY_POLICY =
-  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
-  "img-src 'self' data: blob: https:; connect-src 'self'; frame-src 'self'; " +
-  "font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'";
-
-export const HSTS = "max-age=31536000; includeSubDomains";
+// The header policy's own values (harness/header-policy.ts), which the
+// client's header guard holds every answer to.
+export const CONTENT_SECURITY_POLICY = SECURITY_HEADERS["content-security-policy"];
+export const HSTS = SECURITY_HEADERS["strict-transport-security"];
+export { SECURITY_HEADERS };
 
 type HeaderSource = Headers | Record<string, string>;
 
 const headerOf = (headers: HeaderSource, name: string): string | null =>
   headers instanceof Headers ? headers.get(name) : (headers[name] ?? null);
 
-/** The four security headers every response carries, and HSTS in production only. */
+/** The five security headers every response carries. */
 export const securityHeadersOf = (headers: HeaderSource) => ({
   "content-security-policy": headerOf(headers, "content-security-policy"),
   "x-content-type-options": headerOf(headers, "x-content-type-options"),
@@ -70,16 +70,8 @@ export const securityHeadersOf = (headers: HeaderSource) => ({
   "strict-transport-security": headerOf(headers, "strict-transport-security"),
 });
 
-export const expectedSecurityHeaders = (production: boolean) => ({
-  "content-security-policy": CONTENT_SECURITY_POLICY,
-  "x-content-type-options": "nosniff",
-  "x-frame-options": "DENY",
-  "referrer-policy": "strict-origin-when-cross-origin",
-  "strict-transport-security": production ? HSTS : null,
-});
-
-export const JSON_TYPE = "application/json; charset=utf-8";
-export const TEXT_TYPE = "text/plain; charset=utf-8";
+export const JSON_TYPE = ANSWER_RULES.json.contentType!;
+export const TEXT_TYPE = ANSWER_RULES.text.contentType!;
 
 export const NOT_FOUND = { status: "failed", message: "Not found" };
 export const NOT_LOGGED_IN = { status: "failed", message: "Request user is not logged in." };
@@ -105,7 +97,7 @@ export const NON_STRINGS: [string, unknown][] = [
 ];
 
 /** The key a server signs its session cookie with. */
-export const sessionSecret = (server: TestServer): string => server.env.SECRET ?? "secret";
+export const sessionSecret = (server: TestServer): string => server.env.SECRET!;
 
 /** `s:<id>.<signature>`, the value of a signed session cookie before URL encoding. */
 export const signSessionId = (sessionId: string, secret: string): string =>
@@ -240,11 +232,9 @@ export const SESSION_ID = /^[A-Za-z0-9_-]{32}$/;
  * Checks the `Set-Cookie` of a freshly issued or renewed session: its name,
  * its attributes in order, and an expiry about seven days ahead.
  */
-export const expectSessionCookie = (cookie: ParsedCookie, { secure }: { secure: boolean }) => {
+export const expectSessionCookie = (cookie: ParsedCookie) => {
   expect(cookie.name).toBe("connect.sid");
-  expect(cookie.attributeNames).toEqual(
-    secure ? ["path", "expires", "httponly", "secure", "samesite"] : ["path", "expires", "httponly", "samesite"]
-  );
+  expect(cookie.attributeNames).toEqual(["path", "expires", "httponly", "secure", "samesite"]);
   expect(cookie.attributes.path).toBe("/");
   expect(cookie.attributes.samesite).toBe("Strict");
   expect(cookie.attributes.expires).toMatch(HTTP_DATE);
@@ -309,7 +299,7 @@ export const withDatabaseOffline = async <T>(server: TestServer, during: () => P
   } finally {
     await admin.unsafe(`ALTER DATABASE ${server.db.name} WITH ALLOW_CONNECTIONS true`);
     await admin.close();
-    await waitFor(async () => (await fetch(`${server.url}/api/health`)).status === 200, {
+    await waitFor(async () => (await server.client().get("/api/health")).status === 200, {
       what: "the server to reach its database again",
       timeoutMs: 15_000,
     });
