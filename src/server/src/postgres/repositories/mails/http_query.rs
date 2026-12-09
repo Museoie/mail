@@ -38,9 +38,16 @@ pub struct ListCursor {
     pub id: String,
 }
 
-/// Paging and cursor options for the unified list.
+/// Which folder of the unified list a query reads, and its paging and
+/// cursor options. With no folder flag set it is received mail.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UnifiedMailHeadersOptions {
+    /// Mail sent from one of the addresses.
+    pub sent: bool,
+    /// Saved mail sent to or from one of the addresses.
+    pub saved: bool,
+    /// Spam-flagged received mail only.
+    pub spam: bool,
     pub from: Option<i64>,
     pub size: Option<i64>,
     pub since: Option<String>,
@@ -217,6 +224,39 @@ pub fn build_unified_address_condition(param_index: usize) -> String {
     )
 }
 
+/// The unified Sent list's condition: the sender is one of the addresses.
+pub fn build_unified_sender_condition(param_index: usize) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(from_address, '[]'::jsonb)) AS sender WHERE sender->>'address' = ANY(${param_index}::text[]))"
+    )
+}
+
+/// The addresses a unified folder matches, as the per-account list's
+/// [`build_header_address_condition`]: the sender for Sent, either side for
+/// Saved, the recipients otherwise. Spam is received mail whatever else is
+/// asked, as its flags are.
+fn build_unified_folder_condition(options: &UnifiedMailHeadersOptions, param_index: usize) -> String {
+    let received = build_unified_address_condition(param_index);
+    if options.spam {
+        received
+    } else if options.saved && !options.sent {
+        format!("({} OR {received})", build_unified_sender_condition(param_index))
+    } else if options.sent {
+        build_unified_sender_condition(param_index)
+    } else {
+        received
+    }
+}
+
+/// The folder's flag conditions, as the per-account list's.
+fn unified_folder_flags(options: &UnifiedMailHeadersOptions) -> &'static str {
+    match (options.saved, options.spam) {
+        (_, true) => "AND is_spam = TRUE AND sent = FALSE",
+        (true, false) => "AND saved = TRUE AND is_spam = FALSE",
+        (false, false) => "AND is_spam = FALSE",
+    }
+}
+
 pub fn build_unified_mail_headers_query(
     user_id: &str,
     addresses: &[String],
@@ -224,7 +264,8 @@ pub fn build_unified_mail_headers_query(
     columns: Option<&str>,
 ) -> PreparedQuery {
     let columns = columns.unwrap_or(HEADER_COLUMNS);
-    let address_condition = build_unified_address_condition(2);
+    let address_condition = build_unified_folder_condition(options, 2);
+    let flags = unified_folder_flags(options);
     let mut sql = format!(
         "
     SELECT {columns} FROM mails
@@ -232,7 +273,7 @@ pub fn build_unified_mail_headers_query(
       AND {address_condition}
       AND expunged = FALSE
       AND draft = FALSE
-      AND is_spam = FALSE
+      {flags}
   "
     );
     let mut values = vec![Param::from(user_id), Param::array(addresses)];
@@ -277,19 +318,39 @@ pub fn build_unified_mail_header_id_page_query(
     build_unified_mail_headers_query(user_id, addresses, &options, Some(LIST_CURSOR_COLUMNS))
 }
 
-pub fn build_unified_delta_eviction_query(user_id: &str, addresses: &[String], since: &str) -> PreparedQuery {
-    let address_condition = build_unified_address_condition(2);
+/// What a unified folder's delta reports as gone: the folder's flags
+/// negated, so a row that left the folder is named whichever way it left —
+/// expunged, flagged spam (or no longer spam, for Spam) or, for Saved,
+/// unsaved.
+fn unified_eviction_condition(options: &UnifiedMailHeadersOptions) -> &'static str {
+    match (options.saved, options.spam) {
+        (_, true) => "(expunged = TRUE OR is_spam = FALSE)",
+        (true, false) => "(expunged = TRUE OR is_spam = TRUE OR saved = FALSE)",
+        (false, false) => "(expunged = TRUE OR is_spam = TRUE)",
+    }
+}
+
+/// The ids of the user's rows changed after `since` that the folder no longer
+/// lists. Not bound to the folder's addresses: a row leaving a folder can take
+/// its account out of the folder's list with it (an address whose only spam
+/// mail is marked Not spam is no longer a spam account), and a tombstone for a
+/// row the client never listed removes nothing.
+pub fn build_unified_delta_eviction_query(
+    user_id: &str,
+    options: &UnifiedMailHeadersOptions,
+    since: &str,
+) -> PreparedQuery {
+    let eviction_condition = unified_eviction_condition(options);
     PreparedQuery {
         sql: format!(
             "
       SELECT mail_id FROM mails
       WHERE user_id = $1
-        AND {address_condition}
-        AND (expunged = TRUE OR is_spam = TRUE)
-        AND updated > $3
+        AND {eviction_condition}
+        AND updated > $2
     "
         ),
-        values: vec![Param::from(user_id), Param::array(addresses), Param::from(since)],
+        values: vec![Param::from(user_id), Param::from(since)],
     }
 }
 
@@ -491,6 +552,59 @@ mod tests {
         let page = build_unified_mail_header_id_page_query("u", &addresses, &UnifiedMailHeadersOptions::default(), 10);
         assert!(page.sql.contains("ORDER BY date DESC, mail_id DESC LIMIT $3"));
         assert_eq!(text(&page.values[2]), "11");
+    }
+
+    #[test]
+    fn each_unified_folder_reads_its_side_and_flags() {
+        let addresses = vec!["a@x.test".to_string()];
+        let query = |options: UnifiedMailHeadersOptions| {
+            build_unified_mail_headers_query("u", &addresses, &options, Some("mail_id")).sql
+        };
+        let received = query(UnifiedMailHeadersOptions::default());
+        assert!(received.contains("AS recipient WHERE recipient->>'address' = ANY($2::text[])"));
+        assert!(!received.contains("AS sender"));
+        assert!(received.contains("AND is_spam = FALSE"));
+        assert!(!received.contains("saved = TRUE"));
+
+        let sent = query(UnifiedMailHeadersOptions { sent: true, ..Default::default() });
+        assert!(sent.contains("jsonb_array_elements(COALESCE(from_address, '[]'::jsonb)) AS sender"));
+        assert!(!sent.contains("AS recipient"));
+        assert!(sent.contains("AND is_spam = FALSE"));
+
+        let saved = query(UnifiedMailHeadersOptions { saved: true, ..Default::default() });
+        assert!(saved.contains("AS sender WHERE sender->>'address' = ANY($2::text[])) OR EXISTS"));
+        assert!(saved.contains("AS recipient"));
+        assert!(saved.contains("AND saved = TRUE AND is_spam = FALSE"));
+
+        let spam = query(UnifiedMailHeadersOptions { spam: true, ..Default::default() });
+        assert!(spam.contains("AS recipient"));
+        assert!(!spam.contains("AS sender"));
+        assert!(spam.contains("AND is_spam = TRUE AND sent = FALSE"));
+        assert!(!spam.contains("is_spam = FALSE"));
+
+        // Spam wins over the other flags, side and all.
+        let every = query(UnifiedMailHeadersOptions { sent: true, saved: true, spam: true, ..Default::default() });
+        assert_eq!(every, spam);
+    }
+
+    #[test]
+    fn a_unified_delta_evicts_by_its_folder() {
+        let received = build_unified_delta_eviction_query("u", &UnifiedMailHeadersOptions::default(), "s");
+        assert!(received.sql.contains("AND (expunged = TRUE OR is_spam = TRUE)\n"));
+        // Any of the user's rows, whichever account they named.
+        assert!(!received.sql.contains("ANY("));
+        assert_eq!(received.values.len(), 2);
+        assert_eq!(text(&received.values[0]), "u");
+        assert_eq!(text(&received.values[1]), "s");
+        let eviction = |options: UnifiedMailHeadersOptions| build_unified_delta_eviction_query("u", &options, "s").sql;
+        let spam = eviction(UnifiedMailHeadersOptions { spam: true, ..Default::default() });
+        assert!(spam.contains("AND (expunged = TRUE OR is_spam = FALSE)\n"));
+        let saved = eviction(UnifiedMailHeadersOptions { saved: true, ..Default::default() });
+        assert!(saved.contains("AND (expunged = TRUE OR is_spam = TRUE OR saved = FALSE)\n"));
+        let sent = eviction(UnifiedMailHeadersOptions { sent: true, ..Default::default() });
+        assert_eq!(sent, received.sql);
+        // Spam wins over the other flags, as the list's do.
+        assert_eq!(eviction(UnifiedMailHeadersOptions { sent: true, saved: true, spam: true, ..Default::default() }), spam);
     }
 
     #[test]
