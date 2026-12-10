@@ -1,17 +1,36 @@
-//! Every SQL statement the HTTP mail reads issue, built with no pool
-//! involved so the emitted string and its bound parameters can be asserted
-//! directly.
+//! The statements the HTTP mail reads issue, built with no database involved.
+//!
+//! A list is read in the order of an index, newest first, so a page stops
+//! the read where it ends:
+//!
+//! - a received list reads `mails_recipient` at its address, a sent list
+//!   `mails_sender`, and the saved list (either side) `mails_user_date` with
+//!   the address as a filter;
+//! - a delta (`since`) reads `mails_user_updated` from that time on, the
+//!   few rows changed, and sorts them;
+//! - the next page starts strictly after the `(date, mail_id)` of the row
+//!   the last one ended on ([`ListCursor`]);
+//! - a `since` and a cursor's date are read as Postgres read a `timestamptz`
+//!   ([`postgres_time`]), and passed as microseconds.
 //!
 //! ```ignore
-//! let PreparedQuery { sql, values } = build_mail_headers_query(user_id, address, &options, None);
-//! let result = pool().query(&sql, &values).await?;
+//! let rows = run(build_mail_headers_query(user_id, address, &options, None)).await?.rows;
 //! ```
 
+use chrono::{DateTime, Datelike, TimeZone, Utc};
+use hoie_database_client::{
+    any, call, col, count, list, max, now, seconds, val, when, Bound, Expr, Func, KeyRange, Query, Timestamp, Type,
+};
 use serde_json::json;
 
-use super::domain_scope::{mail_in_domains_condition, scope_to_domains};
-use super::table::PreparedQuery;
+use super::core::fit_address;
+use super::domain_scope::{address_on, mail_in_domains};
+use super::highlight::marked;
 use crate::postgres::Param;
+use crate::postgres::schema::{
+    self, recipient_addresses, sender_addresses, INDEX_MAILS_RECIPIENT, INDEX_MAILS_SEARCH, INDEX_MAILS_SENDER,
+    INDEX_MAILS_USER_DATE, INDEX_MAILS_USER_UPDATED,
+};
 
 /// Which per-account list a query reads, and how.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -20,7 +39,7 @@ pub struct GetMailHeadersOptions {
     pub saved: bool,
     /// Spam-flagged received mail only.
     pub spam: bool,
-    /// Only the mail of these of the owner's domains (`mail_in_domains_condition`).
+    /// Only the mail of these of the owner's domains (`mail_in_domains`).
     pub domains: Option<Vec<String>>,
     pub from: Option<i64>,
     pub size: Option<i64>,
@@ -33,7 +52,8 @@ pub struct GetMailHeadersOptions {
 /// page starts strictly after it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListCursor {
-    /// `date::text`, with the column's microseconds.
+    /// The row's `date` as Postgres printed `timestamptz::text` in UTC
+    /// ([`cursor_date_text`]), with its microseconds.
     pub date: String,
     pub id: String,
 }
@@ -57,254 +77,385 @@ pub struct UnifiedMailHeadersOptions {
     pub after: Option<ListCursor>,
 }
 
-/// Selected by a paged list query: the id, plus the exact sort keys the next
-/// cursor is built from.
-pub const LIST_CURSOR_COLUMNS: &str = "mail_id, date::text AS cursor_date";
+/// Selected by a paged list query: the id, and the row's `date` in whole
+/// microseconds since the epoch, which the next cursor is built from
+/// ([`cursor_date_text`]). The `date` column itself reads in milliseconds.
+pub const LIST_CURSOR_COLUMNS: [&str; 2] = ["mail_id", "cursor_date"];
 
 /// Seconds the delta cursor lags real time.
 const DELTA_CURSOR_SAFETY_MARGIN_SECONDS: i64 = 2;
 
-const RECEIVED_ADDRESS_EXPANSION: &str = "jsonb_array_elements(
-  COALESCE(to_address, '[]'::jsonb) ||
-  COALESCE(cc_address, '[]'::jsonb) ||
-  COALESCE(bcc_address, '[]'::jsonb) ||
-  COALESCE(envelope_to, '[]'::jsonb)
-)->>'address' as address";
-// The lower-cased domain part of the `address` an expansion produced.
-const ADDRESS_DOMAIN: &str = "lower(regexp_replace(address, '^.*@', ''))";
+/// The columns of a list row, in order, shared by the per-account list, the
+/// unified list and search ([`select_header_columns`]). The body is read as
+/// a 400-character prefix, `text_prefix`, for the snippet; References keeps
+/// its first and last two entries.
+pub const HEADER_COLUMNS: [&str; 22] = [
+    "mail_id",
+    "user_id",
+    "subject",
+    "date",
+    "from_address",
+    "from_text",
+    "to_address",
+    "to_text",
+    "cc_address",
+    "cc_text",
+    "bcc_address",
+    "bcc_text",
+    "envelope_to",
+    "read",
+    "saved",
+    "sent",
+    "is_spam",
+    "insight",
+    "text_prefix",
+    "message_id",
+    "in_reply_to",
+    "reference_ids",
+];
 
-const RECEIVED_ADDRESS_NOT_NULL: &str =
-    "(to_address IS NOT NULL OR cc_address IS NOT NULL OR bcc_address IS NOT NULL OR envelope_to IS NOT NULL)";
-
-/// The columns of a list row, shared by the per-account list, the unified
-/// list and search. The body is read as a 400-character prefix, for the
-/// snippet; References keeps its first and last two entries.
-pub const HEADER_COLUMNS: &str = "mail_id, user_id, subject, date, from_address, from_text, to_address, to_text, cc_address, cc_text, bcc_address, bcc_text, envelope_to, read, saved, sent, is_spam, insight, left(text, 400) AS text_prefix, message_id, in_reply_to, CASE WHEN jsonb_array_length(reference_ids) > 3
-    THEN jsonb_build_array(reference_ids->0, reference_ids->-2, reference_ids->-1)
-    ELSE reference_ids END AS reference_ids";
-
-fn address_json(address: &str) -> Param {
-    Param::json(&json!([{ "address": address }]))
+fn header_column(name: &str) -> Expr {
+    match name {
+        "text_prefix" => col("text").left(400),
+        "reference_ids" => {
+            let references = || col("reference_ids");
+            when(
+                references().json_len().gt(val(3)),
+                call(
+                    Func::JsonArray,
+                    [references().json([val(0)]), references().json([val(-2)]), references().json([val(-1)])],
+                ),
+                references(),
+            )
+        }
+        column => col(column),
+    }
 }
 
-pub fn build_header_address_condition(sent: bool, saved: bool) -> String {
-    let sent_condition = "from_address @> $2::jsonb";
-    let received_condition = "(to_address @> $2::jsonb OR cc_address @> $2::jsonb OR bcc_address @> $2::jsonb OR envelope_to @> $2::jsonb)";
-    if saved && !sent {
-        format!("({sent_condition} OR {received_condition})")
-    } else if sent {
-        sent_condition.to_string()
+/// `query` returning the [`HEADER_COLUMNS`] of its rows.
+pub fn select_header_columns(query: Query) -> Query {
+    HEADER_COLUMNS.iter().fold(query, |query, name| query.select(name, header_column(name)))
+}
+
+/// `query` returning `columns`, or the [`HEADER_COLUMNS`] for `None`.
+fn with_columns(query: Query, columns: Option<&[&str]>) -> Query {
+    match columns {
+        Some(columns) => query.columns(columns),
+        None => select_header_columns(query),
+    }
+}
+
+/// A row's `date` in microseconds as `timestamptz::text` printed it in UTC:
+/// `2026-11-15 02:55:04.123456+00`, the fraction without its trailing zeros
+/// and left out when zero. The form a [`ListCursor`] carries.
+pub fn cursor_date_text(micros: i64) -> Option<String> {
+    let time = Utc.timestamp_micros(micros).single()?;
+    let mut text = time.format("%Y-%m-%d %H:%M:%S").to_string();
+    let fraction = micros.rem_euclid(1_000_000);
+    if fraction != 0 {
+        text.push('.');
+        text.push_str(format!("{fraction:06}").trim_end_matches('0'));
+    }
+    text.push_str("+00");
+    Some(text)
+}
+
+/// A time as Postgres read a `timestamptz` parameter, in microseconds since
+/// the epoch: the database's own spellings (RFC 3339, Postgres'
+/// `2026-05-01 10:00:00.5+00`, `March 5, 2026`), a zone offset with seconds
+/// (`+05:30:15`), and RFC 2822's `Mon, 01 Jun 2026 00:00:00 GMT`. `None` for
+/// anything else, for a day that does not exist, and for year 0, which
+/// Postgres does not have.
+pub fn postgres_time(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if text.starts_with("0000") {
+        return None;
+    }
+    if let Some(time) = time_with_zone_seconds(text) {
+        return time;
+    }
+    if let Some(time) = Timestamp::parse(text) {
+        return Some(time.0);
+    }
+    let time = DateTime::parse_from_rfc2822(text).ok()?;
+    (time.year() >= 1).then(|| time.timestamp_micros())
+}
+
+/// A time ending in a zone offset with seconds (`+05:30:15`), which the
+/// database reads only to the minute: `None` when the text does not end in
+/// one, `Some(None)` when the rest is no time or the seconds are past 59.
+fn time_with_zone_seconds(text: &str) -> Option<Option<i64>> {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let zone = bytes.get(n.checked_sub(9)?..)?;
+    let shaped = matches!(zone[0], b'+' | b'-')
+        && zone[3] == b':'
+        && zone[6] == b':'
+        && [1, 2, 4, 5, 7, 8].iter().all(|&i| zone[i].is_ascii_digit());
+    if !shaped {
+        return None;
+    }
+    let seconds = i64::from(zone[7] - b'0') * 10 + i64::from(zone[8] - b'0');
+    let east = if zone[0] == b'-' { -seconds } else { seconds };
+    let to_the_minute = Timestamp::parse(&text[..n - 3]).filter(|_| seconds <= 59);
+    Some(to_the_minute.map(|time| time.0 - east * 1_000_000))
+}
+
+/// `text` for a timestamp column: its microseconds when [`postgres_time`]
+/// reads it, else the text as it is, for the database to read or refuse.
+fn time_param(text: &str) -> Param {
+    postgres_time(text).map_or_else(|| Param::Text(text.to_string()), Param::Timestamp)
+}
+
+/// Whether the party list in `column` names `address`: Postgres's
+/// `column @> '[{"address": address}]'`.
+fn names(column: &str, address: &str) -> Expr {
+    col(column).json_contains(json!([{ "address": address }]))
+}
+
+/// Whether the mail is from `address` (`sent`), to it, or, for the saved
+/// list of received mail, either. Sent wins over saved.
+pub fn build_header_address_condition(sent: bool, saved: bool, address: &str) -> Expr {
+    let address = fit_address(address);
+    let from = names("from_address", &address);
+    let received = any(["to_address", "cc_address", "bcc_address", "envelope_to"].map(|column| names(column, &address)));
+    if sent {
+        from
+    } else if saved {
+        from.or(received)
     } else {
-        received_condition.to_string()
+        received
+    }
+}
+
+/// The cursor's sort keys, typed by the columns.
+fn cursor_keys(after: &ListCursor) -> [Expr; 2] {
+    let mails = schema::table("mails");
+    [mails.val("date", time_param(&after.date)), mails.val("mail_id", after.id.as_str())]
+}
+
+/// `(date, mail_id) < (cursor)`, for a read that is not in the order of
+/// `mails_user_date`.
+fn before_cursor(after: &ListCursor) -> Expr {
+    let [date, id] = cursor_keys(after);
+    col("date").lt(date.clone()).or(col("date").eq(date).and(col("mail_id").lt(id)))
+}
+
+/// The keys of an index in newest-first order under `prefix`: all of them,
+/// or those after the cursor.
+fn newest_first(prefix: Vec<Expr>, after: Option<&ListCursor>) -> KeyRange {
+    match after {
+        Some(after) => KeyRange::within(prefix, Bound::excluded(cursor_keys(after)), Bound::Unbounded),
+        None => KeyRange::eq(prefix),
+    }
+}
+
+/// The user's rows changed after `since`, in `updated` order.
+fn changed_since(user_id: &str, since: &str) -> Query {
+    let mails = schema::table("mails");
+    Query::table("mails").index(
+        INDEX_MAILS_USER_UPDATED,
+        KeyRange::within(
+            [mails.val("user_id", user_id)],
+            Bound::excluded([mails.val("updated", time_param(since))]),
+            Bound::Unbounded,
+        ),
+    )
+}
+
+fn by_date_newest_first(query: Query) -> Query {
+    query.order_by(col("date").desc()).order_by(col("mail_id").desc())
+}
+
+/// OFFSET `from`, LIMIT `size`.
+fn paged(query: Query, from: Option<i64>, size: Option<i64>) -> Query {
+    let query = match from {
+        Some(from) => query.offset(u64::try_from(from).unwrap_or(0)),
+        None => query,
+    };
+    match size {
+        Some(size) => query.limit(u64::try_from(size).unwrap_or(0)),
+        None => query,
     }
 }
 
 /// Header rows for `ids`, in no particular order.
-pub fn build_mail_headers_by_ids_query(user_id: &str, ids: &[String]) -> PreparedQuery {
-    PreparedQuery {
-        sql: format!(
-            "
-    SELECT {HEADER_COLUMNS} FROM mails
-    WHERE user_id = $1
-      AND mail_id = ANY($2::uuid[])
-      AND expunged = FALSE
-  "
-        ),
-        values: vec![Param::from(user_id), Param::array(ids)],
-    }
+pub fn build_mail_headers_by_ids_query(user_id: &str, ids: &[String]) -> Query {
+    let mails = schema::table("mails");
+    let rows = Query::table("mails")
+        .keys(ids.iter().map(|id| mails.key([id.as_str()])))
+        .filter(mails.eq("user_id", user_id))
+        .filter(col("expunged").eq(false));
+    select_header_columns(rows)
 }
 
+/// A per-account list, newest first: `columns` of its rows, or the
+/// [`HEADER_COLUMNS`] for `None`.
 pub fn build_mail_headers_query(
     user_id: &str,
     address: &str,
     options: &GetMailHeadersOptions,
-    columns: Option<&str>,
-) -> PreparedQuery {
-    let columns = columns.unwrap_or(HEADER_COLUMNS);
-    let address_condition = build_header_address_condition(options.sent, options.saved);
-    let mut sql = format!(
-        "
-    SELECT {columns} FROM mails
-    WHERE user_id = $1
-      AND {address_condition}
-      AND expunged = FALSE
-      AND draft = FALSE
-  "
-    );
-    let mut values = vec![Param::from(user_id), address_json(address)];
-    let mut index = 3;
-
+    columns: Option<&[&str]>,
+) -> Query {
+    let mails = schema::table("mails");
+    let user = mails.val("user_id", user_id);
+    let addressed = build_header_address_condition(options.sent, options.saved, address);
+    let rows = match &options.since {
+        Some(since) => {
+            let rows = changed_since(user_id, since).filter(addressed);
+            let rows = match &options.after {
+                Some(after) => rows.filter(before_cursor(after)),
+                None => rows,
+            };
+            by_date_newest_first(rows)
+        }
+        None => {
+            let after = options.after.as_ref();
+            if options.sent {
+                Query::table("mails").index(INDEX_MAILS_SENDER, newest_first(vec![user, val(fit_address(address))], after))
+            } else if options.saved {
+                Query::table("mails").index(INDEX_MAILS_USER_DATE, newest_first(vec![user], after)).filter(addressed)
+            } else {
+                Query::table("mails")
+                    .index(INDEX_MAILS_RECIPIENT, newest_first(vec![user, val(fit_address(address))], after))
+            }
+        }
+    };
+    let mut rows = rows.filter(col("expunged").eq(false)).filter(col("draft").eq(false));
     if options.saved {
-        sql.push_str(" AND saved = TRUE");
+        rows = rows.filter(col("saved").eq(true));
     }
-    if options.spam {
-        sql.push_str(" AND is_spam = TRUE AND sent = FALSE");
+    rows = if options.spam {
+        rows.filter(col("is_spam").eq(true)).filter(col("sent").eq(false))
     } else {
-        sql.push_str(" AND is_spam = FALSE");
-    }
+        rows.filter(col("is_spam").eq(false))
+    };
     if let Some(domains) = &options.domains {
-        sql.push_str(&format!(" AND {}", mail_in_domains_condition(index, "")));
-        index += 1;
-        values.push(Param::array(domains));
+        rows = rows.filter(mail_in_domains(domains));
     }
-    if let Some(since) = &options.since {
-        sql.push_str(&format!(" AND updated > ${index}"));
-        index += 1;
-        values.push(Param::from(since.as_str()));
-    }
-    if let Some(after) = &options.after {
-        sql.push_str(&format!(" AND (date, mail_id) < (${index}::timestamptz, ${}::uuid)", index + 1));
-        values.push(Param::from(after.date.as_str()));
-        values.push(Param::from(after.id.as_str()));
-        index += 2;
-    }
-    sql.push_str(" ORDER BY date DESC, mail_id DESC");
-    if let Some(size) = options.size {
-        sql.push_str(&format!(" LIMIT ${index}"));
-        index += 1;
-        values.push(Param::from(size));
-    }
-    if let Some(from) = options.from {
-        sql.push_str(&format!(" OFFSET ${index}"));
-        values.push(Param::from(from));
-    }
-    PreparedQuery { sql, values }
+    with_columns(paged(rows, options.from, options.size), columns)
+}
+
+/// The `date` in microseconds, for the next cursor.
+fn cursor_date() -> Expr {
+    col("date").cast(Type::Int)
 }
 
 /// One page of a folder's ids: `limit` rows after `options.after`, plus one
-/// more so the caller can tell whether another page follows.
+/// more so the caller can tell whether another page follows. Returns the
+/// [`LIST_CURSOR_COLUMNS`].
 pub fn build_mail_header_id_page_query(
     user_id: &str,
     address: &str,
     options: &GetMailHeadersOptions,
     limit: i64,
-) -> PreparedQuery {
+) -> Query {
     let options = GetMailHeadersOptions { from: None, size: Some(limit + 1), ..options.clone() };
-    build_mail_headers_query(user_id, address, &options, Some(LIST_CURSOR_COLUMNS))
+    build_mail_headers_query(user_id, address, &options, Some(&["mail_id"])).select("cursor_date", cursor_date())
 }
 
-pub fn build_delta_as_of_query() -> PreparedQuery {
-    PreparedQuery {
-        sql: "SELECT now() - make_interval(secs => $1) AS as_of".to_string(),
-        values: vec![Param::from(DELTA_CURSOR_SAFETY_MARGIN_SECONDS)],
-    }
+/// The time a delta answers as of, a little behind the clock so a write
+/// committing now is read by the next delta: `as_of`.
+pub fn build_delta_as_of_query() -> Query {
+    Query::row().select("as_of", now().sub(seconds(DELTA_CURSOR_SAFETY_MARGIN_SECONDS)))
 }
 
+/// The ids of the list's mails changed since `since` that left the view:
+/// expunged, or moved out of (or, for the spam view, into) spam.
 pub fn build_delta_eviction_query(
     user_id: &str,
     address: &str,
     options: &GetMailHeadersOptions,
     since: &str,
-) -> PreparedQuery {
-    let address_condition = build_header_address_condition(options.sent, options.saved);
-    let eviction_condition =
-        if options.spam { "(expunged = TRUE OR is_spam = FALSE)" } else { "(expunged = TRUE OR is_spam = TRUE)" };
-    let (sql, values) = scope_to_domains(
-        format!(
-            "
-      SELECT mail_id FROM mails
-      WHERE user_id = $1
-        AND {address_condition}
-        AND {eviction_condition}
-        AND updated > $3
-    "
-        ),
-        vec![Param::from(user_id), address_json(address), Param::from(since)],
-        options.domains.as_deref(),
-        "",
-    );
-    PreparedQuery { sql, values }
+) -> Query {
+    let left = if options.spam {
+        col("expunged").eq(true).or(col("is_spam").eq(false))
+    } else {
+        col("expunged").eq(true).or(col("is_spam").eq(true))
+    };
+    let mut rows =
+        changed_since(user_id, since).filter(build_header_address_condition(options.sent, options.saved, address)).filter(left);
+    if let Some(domains) = &options.domains {
+        rows = rows.filter(mail_in_domains(domains));
+    }
+    rows.columns(["mail_id"])
 }
 
-/// A mail belongs to the unified view when any recipient column names one of
-/// the user's receiving addresses, bound as one text[].
-pub fn build_unified_address_condition(param_index: usize) -> String {
-    format!(
-        "EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(to_address, '[]'::jsonb) || COALESCE(cc_address, '[]'::jsonb) || COALESCE(bcc_address, '[]'::jsonb) || COALESCE(envelope_to, '[]'::jsonb)) AS recipient WHERE recipient->>'address' = ANY(${param_index}::text[]))"
-    )
+/// The addresses, as the address indexes hold them.
+fn fitted(addresses: &[String]) -> Expr {
+    list(addresses.iter().map(|address| val(fit_address(address))))
+}
+
+/// A mail belongs to the unified view when a recipient column names one of
+/// the user's receiving addresses.
+pub fn build_unified_address_condition(addresses: &[String]) -> Expr {
+    recipient_addresses().list_overlaps(fitted(addresses))
 }
 
 /// The unified Sent list's condition: the sender is one of the addresses.
-pub fn build_unified_sender_condition(param_index: usize) -> String {
-    format!(
-        "EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(from_address, '[]'::jsonb)) AS sender WHERE sender->>'address' = ANY(${param_index}::text[]))"
-    )
+pub fn build_unified_sender_condition(addresses: &[String]) -> Expr {
+    sender_addresses().list_overlaps(fitted(addresses))
 }
 
 /// The addresses a unified folder matches, as the per-account list's
 /// [`build_header_address_condition`]: the sender for Sent, either side for
 /// Saved, the recipients otherwise. Spam is received mail whatever else is
 /// asked, as its flags are.
-fn build_unified_folder_condition(options: &UnifiedMailHeadersOptions, param_index: usize) -> String {
-    let received = build_unified_address_condition(param_index);
+fn build_unified_folder_condition(options: &UnifiedMailHeadersOptions, addresses: &[String]) -> Expr {
+    let received = build_unified_address_condition(addresses);
     if options.spam {
         received
     } else if options.saved && !options.sent {
-        format!("({} OR {received})", build_unified_sender_condition(param_index))
+        build_unified_sender_condition(addresses).or(received)
     } else if options.sent {
-        build_unified_sender_condition(param_index)
+        build_unified_sender_condition(addresses)
     } else {
         received
     }
 }
 
-/// The folder's flag conditions, as the per-account list's.
-fn unified_folder_flags(options: &UnifiedMailHeadersOptions) -> &'static str {
+/// `rows` kept to the folder's flags, as the per-account list's.
+fn unified_folder_flags(rows: Query, options: &UnifiedMailHeadersOptions) -> Query {
     match (options.saved, options.spam) {
-        (_, true) => "AND is_spam = TRUE AND sent = FALSE",
-        (true, false) => "AND saved = TRUE AND is_spam = FALSE",
-        (false, false) => "AND is_spam = FALSE",
+        (_, true) => rows.filter(col("is_spam").eq(true)).filter(col("sent").eq(false)),
+        (true, false) => rows.filter(col("saved").eq(true)).filter(col("is_spam").eq(false)),
+        (false, false) => rows.filter(col("is_spam").eq(false)),
     }
 }
 
+/// The unified list: unread first, or newest first for a paged list.
 pub fn build_unified_mail_headers_query(
     user_id: &str,
     addresses: &[String],
     options: &UnifiedMailHeadersOptions,
-    columns: Option<&str>,
-) -> PreparedQuery {
-    let columns = columns.unwrap_or(HEADER_COLUMNS);
-    let address_condition = build_unified_folder_condition(options, 2);
-    let flags = unified_folder_flags(options);
-    let mut sql = format!(
-        "
-    SELECT {columns} FROM mails
-    WHERE user_id = $1
-      AND {address_condition}
-      AND expunged = FALSE
-      AND draft = FALSE
-      {flags}
-  "
-    );
-    let mut values = vec![Param::from(user_id), Param::array(addresses)];
-    let mut index = 3;
-
-    if let Some(since) = &options.since {
-        sql.push_str(&format!(" AND updated > ${index}"));
-        index += 1;
-        values.push(Param::from(since.as_str()));
-    }
-    if options.newest_first {
-        if let Some(after) = &options.after {
-            sql.push_str(&format!(" AND (date, mail_id) < (${index}::timestamptz, ${}::uuid)", index + 1));
-            values.push(Param::from(after.date.as_str()));
-            values.push(Param::from(after.id.as_str()));
-            index += 2;
+    columns: Option<&[&str]>,
+) -> Query {
+    let mails = schema::table("mails");
+    let after = options.after.as_ref().filter(|_| options.newest_first);
+    let rows = match &options.since {
+        Some(since) => {
+            let rows = changed_since(user_id, since);
+            match after {
+                Some(after) => rows.filter(before_cursor(after)),
+                None => rows,
+            }
         }
-        sql.push_str(" ORDER BY date DESC, mail_id DESC");
+        None => Query::table("mails").index(INDEX_MAILS_USER_DATE, newest_first(vec![mails.val("user_id", user_id)], after)),
+    };
+    let rows = rows
+        .filter(build_unified_folder_condition(options, addresses))
+        .filter(col("expunged").eq(false))
+        .filter(col("draft").eq(false));
+    let rows = unified_folder_flags(rows, options);
+    let rows = if !options.newest_first {
+        rows.order_by(col("read").asc()).order_by(col("date").desc())
+    } else if options.since.is_some() {
+        by_date_newest_first(rows)
     } else {
-        sql.push_str(" ORDER BY read ASC, date DESC");
-    }
-    if let Some(size) = options.size {
-        sql.push_str(&format!(" LIMIT ${index}"));
-        index += 1;
-        values.push(Param::from(size));
-    }
-    if let Some(from) = options.from {
-        sql.push_str(&format!(" OFFSET ${index}"));
-        values.push(Param::from(from));
-    }
-    PreparedQuery { sql, values }
+        // `mails_user_date` order already.
+        rows
+    };
+    with_columns(paged(rows, options.from, options.size), columns)
 }
 
 /// The unified list's [`build_mail_header_id_page_query`], newest first.
@@ -313,20 +464,21 @@ pub fn build_unified_mail_header_id_page_query(
     addresses: &[String],
     options: &UnifiedMailHeadersOptions,
     limit: i64,
-) -> PreparedQuery {
+) -> Query {
     let options = UnifiedMailHeadersOptions { newest_first: true, from: None, size: Some(limit + 1), ..options.clone() };
-    build_unified_mail_headers_query(user_id, addresses, &options, Some(LIST_CURSOR_COLUMNS))
+    build_unified_mail_headers_query(user_id, addresses, &options, Some(&["mail_id"])).select("cursor_date", cursor_date())
 }
 
 /// What a unified folder's delta reports as gone: the folder's flags
 /// negated, so a row that left the folder is named whichever way it left —
 /// expunged, flagged spam (or no longer spam, for Spam) or, for Saved,
 /// unsaved.
-fn unified_eviction_condition(options: &UnifiedMailHeadersOptions) -> &'static str {
+fn unified_eviction_condition(options: &UnifiedMailHeadersOptions) -> Expr {
+    let expunged = col("expunged").eq(true);
     match (options.saved, options.spam) {
-        (_, true) => "(expunged = TRUE OR is_spam = FALSE)",
-        (true, false) => "(expunged = TRUE OR is_spam = TRUE OR saved = FALSE)",
-        (false, false) => "(expunged = TRUE OR is_spam = TRUE)",
+        (_, true) => expunged.or(col("is_spam").eq(false)),
+        (true, false) => any([expunged, col("is_spam").eq(true), col("saved").eq(false)]),
+        (false, false) => expunged.or(col("is_spam").eq(true)),
     }
 }
 
@@ -335,94 +487,92 @@ fn unified_eviction_condition(options: &UnifiedMailHeadersOptions) -> &'static s
 /// its account out of the folder's list with it (an address whose only spam
 /// mail is marked Not spam is no longer a spam account), and a tombstone for a
 /// row the client never listed removes nothing.
-pub fn build_unified_delta_eviction_query(
-    user_id: &str,
-    options: &UnifiedMailHeadersOptions,
-    since: &str,
-) -> PreparedQuery {
-    let eviction_condition = unified_eviction_condition(options);
-    PreparedQuery {
-        sql: format!(
-            "
-      SELECT mail_id FROM mails
-      WHERE user_id = $1
-        AND {eviction_condition}
-        AND updated > $2
-    "
-        ),
-        values: vec![Param::from(user_id), Param::from(since)],
+pub fn build_unified_delta_eviction_query(user_id: &str, options: &UnifiedMailHeadersOptions, since: &str) -> Query {
+    changed_since(user_id, since).filter(unified_eviction_condition(options)).columns(["mail_id"])
+}
+
+/// Full-text search through `mails_search`, best match first: the header
+/// columns and `rank` of at most 1,000 hits. Their highlights are read
+/// apart, a batch of hits at a time ([`build_search_marks_query`]).
+pub fn build_search_mails_query(user_id: &str, search_term: &str) -> Query {
+    let mails = schema::table("mails");
+    let hits = Query::table("mails")
+        .search(INDEX_MAILS_SEARCH, [mails.val("user_id", user_id)], val(search_term))
+        .filter(col("expunged").eq(false))
+        .filter(col("draft").eq(false));
+    select_header_columns(hits)
+        .select("rank", Expr::Rank)
+        .order_by(Expr::Rank.desc())
+        .order_by(col("date").desc())
+        .limit(1000)
+}
+
+/// The subject and text of `user_id`'s mails among `ids` (a batch of search
+/// hits), with the words of `search_term` marked, for
+/// [`highlight`](super::highlight::highlight): `mail_id`, `subject_marked`
+/// and `text_marked`, in no particular order. Another user's id reads
+/// nothing. `None` when the term has no word to mark.
+pub fn build_search_marks_query(user_id: &str, ids: &[String], search_term: &str) -> Option<Query> {
+    let mails = schema::table("mails");
+    let marks = [("subject_marked", "subject"), ("text_marked", "text")]
+        .into_iter()
+        .filter_map(|(name, column)| Some((name, marked(column, search_term)?)))
+        .collect::<Vec<_>>();
+    if marks.is_empty() {
+        return None;
     }
+    let rows = Query::table("mails")
+        .keys(ids.iter().map(|id| mails.key([id.as_str()])))
+        .filter(mails.eq("user_id", user_id))
+        .columns(["mail_id"]);
+    Some(marks.into_iter().fold(rows, |rows, (name, marked)| rows.select(name, marked)))
 }
 
-pub fn build_search_mails_query(user_id: &str, search_term: &str) -> PreparedQuery {
-    PreparedQuery {
-        sql: format!(
-            "
-      SELECT
-        {HEADER_COLUMNS},
-        ts_rank(search_vector, plainto_tsquery('english', $2)) as rank,
-        ts_headline('english', subject, plainto_tsquery('english', $2),
-          'StartSel=<em>, StopSel=</em>, MaxWords=50, MinWords=10') as subject_highlight,
-        ts_headline('english', text, plainto_tsquery('english', $2),
-          'StartSel=<em>, StopSel=</em>, MaxWords=50, MinWords=10') as text_highlight
-      FROM mails
-      WHERE user_id = $1
-        AND search_vector @@ plainto_tsquery('english', $2)
-        AND expunged = FALSE
-        AND draft = FALSE
-      ORDER BY rank DESC, date DESC
-      LIMIT 1000
-    "
-        ),
-        values: vec![Param::from(user_id), Param::from(search_term)],
+/// `rows` seen once per distinct address of `expansion` (a mail counts once
+/// per address it names), kept to the addresses on `domain_filter`, grouped
+/// by address.
+fn by_address(rows: Query, expansion: Expr, domain_filter: Option<&[String]>) -> Query {
+    let mut rows = rows.each("address", expansion).filter(col("address").is_not_null());
+    if let Some(domains) = domain_filter {
+        // Postgres compared `lower(<after the last @>)` with each name, so a
+        // name with an upper-case letter matched nothing.
+        let names = domains.iter().filter(|name| **name == name.to_lowercase());
+        rows = rows.filter(any(names.map(|name| address_on(col("address"), name))));
     }
+    rows.group_by([col("address")])
 }
 
-/// Which mails and addresses an account statement reads, shared by the
-/// account stats and the account list so the two always name the same
-/// accounts: the address expansion, the row conditions, the domain condition
-/// on `address`, and the values they bind (`$1` the user, then the domain
-/// filter, then the scope).
-struct AccountRows {
-    address_expansion: &'static str,
-    address_not_null: &'static str,
-    spam_condition: &'static str,
-    scope_condition: String,
-    domain_condition: String,
-    values: Vec<Param>,
+/// [`by_address`] with the counts: `address`, `count`, `unread`,
+/// `saved_count` and `latest`, the newest mail's date, newest first.
+fn grouped_by_address(rows: Query, expansion: Expr, domain_filter: Option<&[String]>) -> Query {
+    by_address(rows, expansion, domain_filter)
+        .select("address", col("address"))
+        .select("count", count())
+        .select("unread", count().filter(col("read").eq(false)))
+        .select("saved_count", count().filter(col("saved").eq(true)))
+        .select("latest", max(col("date")))
+        .order_by(max(col("date")).desc())
 }
 
-fn account_rows(
-    user_id: &str,
-    sent: bool,
-    domain_filter: Option<&[String]>,
-    spam_only: bool,
-    scope_domains: Option<&[String]>,
-) -> AccountRows {
-    let use_sent_expansion = sent && !spam_only;
-    let address_expansion = if use_sent_expansion {
-        "jsonb_array_elements(from_address)->>'address' as address"
+/// Which mails an account statement reads, and the addresses it reads them
+/// under, shared by the account stats and the account list so the two always
+/// name the same accounts.
+fn account_rows(user_id: &str, sent: bool, spam_only: bool, scope_domains: Option<&[String]>) -> (Query, Expr) {
+    let mails = schema::table("mails");
+    let mut rows = Query::table("mails")
+        .index(INDEX_MAILS_USER_DATE, KeyRange::eq([mails.val("user_id", user_id)]))
+        .filter(col("expunged").eq(false))
+        .filter(col("draft").eq(false));
+    rows = if spam_only {
+        rows.filter(col("is_spam").eq(true)).filter(col("sent").eq(false))
     } else {
-        RECEIVED_ADDRESS_EXPANSION
+        rows.filter(col("is_spam").eq(false))
     };
-    let address_not_null = if use_sent_expansion { "from_address IS NOT NULL" } else { RECEIVED_ADDRESS_NOT_NULL };
-    let spam_condition = if spam_only { "AND is_spam = TRUE AND sent = FALSE" } else { "AND is_spam = FALSE" };
-    let mut values = vec![Param::from(user_id)];
-    let domain_condition = match domain_filter {
-        Some(domains) => {
-            values.push(Param::array(domains));
-            format!("AND {ADDRESS_DOMAIN} = ANY(${}::text[])", values.len())
-        }
-        None => String::new(),
-    };
-    let scope_condition = match scope_domains {
-        Some(domains) => {
-            values.push(Param::array(domains));
-            format!("AND {}", mail_in_domains_condition(values.len(), ""))
-        }
-        None => String::new(),
-    };
-    AccountRows { address_expansion, address_not_null, spam_condition, scope_condition, domain_condition, values }
+    if let Some(domains) = scope_domains {
+        rows = rows.filter(mail_in_domains(domains));
+    }
+    let expansion = if sent && !spam_only { sender_addresses() } else { recipient_addresses() };
+    (rows, expansion)
 }
 
 /// The accounts (addresses) a store holds mail for, with their counts.
@@ -437,311 +587,144 @@ pub fn build_account_stats_query(
     domain_filter: Option<&[String]>,
     spam_only: bool,
     scope_domains: Option<&[String]>,
-) -> PreparedQuery {
-    let AccountRows { address_expansion, address_not_null, spam_condition, scope_condition, domain_condition, values } =
-        account_rows(user_id, sent, domain_filter, spam_only, scope_domains);
-    let sql = format!(
-        "
-      WITH expanded_mails AS (
-        SELECT DISTINCT
-          mail_id, read, saved, date,
-          {address_expansion}
-        FROM mails
-        WHERE user_id = $1
-          AND expunged = FALSE
-          AND draft = FALSE
-          {spam_condition}
-          AND {address_not_null}
-          {scope_condition}
-      )
-      SELECT
-        address,
-        COUNT(*) as count,
-        SUM(CASE WHEN read = FALSE THEN 1 ELSE 0 END) as unread,
-        SUM(CASE WHEN saved = TRUE THEN 1 ELSE 0 END) as saved_count,
-        MAX(date) as latest
-      FROM expanded_mails
-      WHERE address IS NOT NULL
-      {domain_condition}
-      GROUP BY address
-      ORDER BY latest DESC
-    "
-    );
-    PreparedQuery { sql, values }
+) -> Query {
+    let (rows, expansion) = account_rows(user_id, sent, spam_only, scope_domains);
+    grouped_by_address(rows, expansion, domain_filter)
 }
 
 /// The addresses of [`build_account_stats_query`] (not the spam view), in
-/// its order, newest mail first, without the counts: the account list IMAP
-/// derives its account folders from, read on every LIST and on every
-/// existence check that has no recent listing to go by.
-///
-/// The same rows and addresses, read for less. Without counts there is no
-/// mail to tell apart, so the expanded rows are grouped as they come. The
-/// domain is then checked once per address rather than once per mail that
-/// names it; `MATERIALIZED` keeps the planner from pushing that check back
-/// below the grouping.
+/// its order, newest mail first, without the counts: `address` and
+/// `latest`. The account list IMAP derives its account folders from, read
+/// on every LIST and on every existence check that has no recent listing to
+/// go by.
 pub fn build_account_addresses_query(
     user_id: &str,
     sent: bool,
     domain_filter: Option<&[String]>,
     scope_domains: Option<&[String]>,
-) -> PreparedQuery {
-    let AccountRows { address_expansion, address_not_null, spam_condition, scope_condition, domain_condition, values } =
-        account_rows(user_id, sent, domain_filter, false, scope_domains);
-    let sql = format!(
-        "
-      WITH latest_by_address AS MATERIALIZED (
-        SELECT address, MAX(date) as latest
-        FROM (
-          SELECT
-            date,
-            {address_expansion}
-          FROM mails
-          WHERE user_id = $1
-            AND expunged = FALSE
-            AND draft = FALSE
-            {spam_condition}
-            AND {address_not_null}
-            {scope_condition}
-        ) AS expanded_mails
-        GROUP BY address
-      )
-      SELECT address, latest
-      FROM latest_by_address
-      WHERE address IS NOT NULL
-      {domain_condition}
-      ORDER BY latest DESC
-    "
-    );
-    PreparedQuery { sql, values }
+) -> Query {
+    let (rows, expansion) = account_rows(user_id, sent, false, scope_domains);
+    by_address(rows, expansion, domain_filter)
+        .select("address", col("address"))
+        .select("latest", max(col("date")))
+        .order_by(max(col("date")).desc())
 }
 
-pub fn build_search_account_stats_query(user_id: &str, search_term: &str, domain_filter: Option<&[String]>) -> PreparedQuery {
-    let domain_condition =
-        if domain_filter.is_some() { format!("AND {ADDRESS_DOMAIN} = ANY($3::text[])") } else { String::new() };
-    let sql = format!(
-        "
-      WITH expanded_mails AS (
-        SELECT DISTINCT
-          mail_id, read, saved, date,
-          {RECEIVED_ADDRESS_EXPANSION}
-        FROM mails
-        WHERE user_id = $1
-          AND expunged = FALSE
-          AND draft = FALSE
-          AND {RECEIVED_ADDRESS_NOT_NULL}
-          AND search_vector @@ plainto_tsquery('english', $2)
-      )
-      SELECT
-        address,
-        COUNT(*) as count,
-        SUM(CASE WHEN read = FALSE THEN 1 ELSE 0 END) as unread,
-        SUM(CASE WHEN saved = TRUE THEN 1 ELSE 0 END) as saved_count,
-        MAX(date) as latest
-      FROM expanded_mails
-      WHERE address IS NOT NULL
-      {domain_condition}
-      GROUP BY address
-      ORDER BY latest DESC
-    "
-    );
-    let mut values = vec![Param::from(user_id), Param::from(search_term)];
-    if let Some(domains) = domain_filter {
-        values.push(Param::array(domains));
-    }
-    PreparedQuery { sql, values }
+/// The received accounts of the mails matching `search_term`, as
+/// [`build_account_stats_query`] counts them.
+pub fn build_search_account_stats_query(user_id: &str, search_term: &str, domain_filter: Option<&[String]>) -> Query {
+    let mails = schema::table("mails");
+    let hits = Query::table("mails")
+        .search(INDEX_MAILS_SEARCH, [mails.val("user_id", user_id)], val(search_term))
+        .filter(col("expunged").eq(false))
+        .filter(col("draft").eq(false));
+    grouped_by_address(hits, recipient_addresses(), domain_filter)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn text(param: &Param) -> &str {
-        match param {
-            Param::Text(text) => text,
-            other => panic!("a text parameter, not {other:?}"),
+    #[test]
+    fn a_cursor_date_reads_as_postgres_printed_it() {
+        assert_eq!(cursor_date_text(1_794_711_304_123_456).as_deref(), Some("2026-11-15 02:55:04.123456+00"));
+        assert_eq!(cursor_date_text(1_794_711_304_120_000).as_deref(), Some("2026-11-15 02:55:04.12+00"));
+        assert_eq!(cursor_date_text(1_794_711_304_000_000).as_deref(), Some("2026-11-15 02:55:04+00"));
+        assert_eq!(cursor_date_text(-1).as_deref(), Some("1969-12-31 23:59:59.999999+00"));
+        assert_eq!(cursor_date_text(i64::MAX), None);
+    }
+
+    #[test]
+    fn a_time_reads_as_postgres_read_a_timestamptz() {
+        let june = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap().timestamp_micros();
+        for spelling in [
+            "2026-06-01T00:00:00Z",
+            "2026-06-01T00:00:00.000Z",
+            "2026-06-01T09:00:00+09:00",
+            "2026-05-31T16:00:00-08:00",
+            "2026-06-01T00:00:00",
+            "2026-06-01T00:00Z",
+            "2026-06-01",
+            "2026-06-01 00:00:00",
+            "2026-06-01t00:00:00z",
+            " 2026-06-01T00:00:00Z ",
+            "2026-05-31 24:00:00+00",
+            "June 1, 2026",
+            // A zone to the second, which the database does not read.
+            "2026-06-01 05:30:15+05:30:15",
+            "2026-05-31 18:29:45-05:30:15",
+            // RFC 2822, as an HTTP date is written.
+            "Mon, 01 Jun 2026 00:00:00 GMT",
+            "01 Jun 2026 09:00:00 +0900",
+        ] {
+            assert_eq!(postgres_time(spelling), Some(june), "{spelling}");
+        }
+        assert_eq!(postgres_time("2026-06-01T00:00:00.123456Z"), Some(june + 123_456));
+        assert_eq!(postgres_time("2026-06-01 00:00:00.5+00"), Some(june + 500_000));
+        assert_eq!(postgres_time("9999-12-31 23:59:59+00"), Some(253_402_300_799_000_000));
+        assert_eq!(postgres_time("0001-01-01 00:00:00+00"), Some(-62_135_596_800_000_000));
+        for refused in [
+            "",
+            "abc",
+            "2020",
+            "2026-02-30",
+            "2026-02-30T00:00:00Z",
+            "2026-13-01 00:00:00+00",
+            "2026-01-01 25:00:00+00",
+            "2026-01-01 00:61:00+00",
+            "2026-01-01 00:00:00+99",
+            "2026-01-01 00:00:00+05:30:60",
+            "2026-01-01 99:00:00+05:30:15",
+            // Postgres has no year 0.
+            "0000-01-01 00:00:00+00",
+            "Mon, 01 Jun 0000 00:00:00 GMT",
+        ] {
+            assert_eq!(postgres_time(refused), None, "{refused}");
         }
     }
 
     #[test]
-    fn address_conditions_follow_the_view() {
-        assert_eq!(build_header_address_condition(true, false), "from_address @> $2::jsonb");
-        assert!(build_header_address_condition(false, false).starts_with("(to_address @> $2::jsonb OR cc_address"));
-        let saved = build_header_address_condition(false, true);
-        assert!(saved.starts_with("(from_address @> $2::jsonb OR (to_address"));
-        // Sent wins over saved.
-        assert_eq!(build_header_address_condition(true, true), "from_address @> $2::jsonb");
+    fn sent_wins_over_saved_in_the_address_condition() {
+        let from = names("from_address", "a@x.test");
+        assert_eq!(build_header_address_condition(true, false, "a@x.test"), from);
+        assert_eq!(build_header_address_condition(true, true, "a@x.test"), from);
+        let received = build_header_address_condition(false, false, "a@x.test");
+        assert_eq!(build_header_address_condition(false, true, "a@x.test"), from.or(received));
     }
 
     #[test]
-    fn a_full_list_query_numbers_its_parameters_in_order() {
-        let options = GetMailHeadersOptions { saved: true, from: Some(0), size: Some(10_000), ..Default::default() };
-        let query = build_mail_headers_query("u", "a@x.test", &options, Some("mail_id"));
-        assert!(query.sql.contains("SELECT mail_id FROM mails"));
-        assert!(query.sql.contains(" AND saved = TRUE AND is_spam = FALSE ORDER BY date DESC, mail_id DESC LIMIT $3 OFFSET $4"));
-        assert_eq!(query.values.len(), 4);
-        assert_eq!(text(&query.values[1]), r#"[{"address":"a@x.test"}]"#);
-        assert_eq!(text(&query.values[2]), "10000");
-        assert_eq!(text(&query.values[3]), "0");
-    }
-
-    #[test]
-    fn a_page_query_asks_for_one_row_past_the_page_after_the_cursor() {
-        let after = ListCursor { date: "2026-11-15 02:55:04.123456+00".into(), id: "i".into() };
-        let options = GetMailHeadersOptions { spam: true, after: Some(after), ..Default::default() };
-        let query = build_mail_header_id_page_query("u", "a@x.test", &options, 50);
-        assert!(query.sql.contains("SELECT mail_id, date::text AS cursor_date FROM mails"));
-        assert!(query.sql.contains(
-            " AND is_spam = TRUE AND sent = FALSE AND (date, mail_id) < ($3::timestamptz, $4::uuid) ORDER BY date DESC, mail_id DESC LIMIT $5"
-        ));
-        assert!(!query.sql.contains("OFFSET"));
-        assert_eq!(text(&query.values[4]), "51");
-    }
-
-    #[test]
-    fn a_delta_query_reads_rows_changed_since() {
-        let options = GetMailHeadersOptions { since: Some("2026-01-01T00:00:00.000Z".into()), ..Default::default() };
-        let query = build_mail_headers_query("u", "a@x.test", &options, None);
-        assert!(query.sql.contains(" AND is_spam = FALSE AND updated > $3 ORDER BY"));
-        assert!(!query.sql.contains("LIMIT"));
-        let eviction = build_delta_eviction_query("u", "a@x.test", &options, "s");
-        assert!(eviction.sql.contains("(expunged = TRUE OR is_spam = TRUE)"));
-        let spam = GetMailHeadersOptions { spam: true, ..options };
-        assert!(build_delta_eviction_query("u", "a", &spam, "s").sql.contains("(expunged = TRUE OR is_spam = FALSE)"));
-    }
-
-    #[test]
-    fn the_unified_list_is_unread_first_unless_paged() {
-        let addresses = vec!["a@x.test".to_string(), "b\"@x.test".to_string()];
-        let full = build_unified_mail_headers_query(
-            "u",
-            &addresses,
-            &UnifiedMailHeadersOptions { from: Some(0), size: Some(10_000), ..Default::default() },
-            None,
-        );
-        assert!(full.sql.contains("ORDER BY read ASC, date DESC LIMIT $3 OFFSET $4"));
-        assert_eq!(text(&full.values[1]), r#"{"a@x.test","b\"@x.test"}"#);
-        let page = build_unified_mail_header_id_page_query("u", &addresses, &UnifiedMailHeadersOptions::default(), 10);
-        assert!(page.sql.contains("ORDER BY date DESC, mail_id DESC LIMIT $3"));
-        assert_eq!(text(&page.values[2]), "11");
-    }
-
-    #[test]
-    fn each_unified_folder_reads_its_side_and_flags() {
+    fn each_unified_folder_reads_its_side() {
         let addresses = vec!["a@x.test".to_string()];
-        let query = |options: UnifiedMailHeadersOptions| {
-            build_unified_mail_headers_query("u", &addresses, &options, Some("mail_id")).sql
+        let condition = |sent, saved, spam| {
+            let options = UnifiedMailHeadersOptions { sent, saved, spam, ..Default::default() };
+            build_unified_folder_condition(&options, &addresses)
         };
-        let received = query(UnifiedMailHeadersOptions::default());
-        assert!(received.contains("AS recipient WHERE recipient->>'address' = ANY($2::text[])"));
-        assert!(!received.contains("AS sender"));
-        assert!(received.contains("AND is_spam = FALSE"));
-        assert!(!received.contains("saved = TRUE"));
-
-        let sent = query(UnifiedMailHeadersOptions { sent: true, ..Default::default() });
-        assert!(sent.contains("jsonb_array_elements(COALESCE(from_address, '[]'::jsonb)) AS sender"));
-        assert!(!sent.contains("AS recipient"));
-        assert!(sent.contains("AND is_spam = FALSE"));
-
-        let saved = query(UnifiedMailHeadersOptions { saved: true, ..Default::default() });
-        assert!(saved.contains("AS sender WHERE sender->>'address' = ANY($2::text[])) OR EXISTS"));
-        assert!(saved.contains("AS recipient"));
-        assert!(saved.contains("AND saved = TRUE AND is_spam = FALSE"));
-
-        let spam = query(UnifiedMailHeadersOptions { spam: true, ..Default::default() });
-        assert!(spam.contains("AS recipient"));
-        assert!(!spam.contains("AS sender"));
-        assert!(spam.contains("AND is_spam = TRUE AND sent = FALSE"));
-        assert!(!spam.contains("is_spam = FALSE"));
-
-        // Spam wins over the other flags, side and all.
-        let every = query(UnifiedMailHeadersOptions { sent: true, saved: true, spam: true, ..Default::default() });
-        assert_eq!(every, spam);
+        let received = build_unified_address_condition(&addresses);
+        let sender = build_unified_sender_condition(&addresses);
+        assert_eq!(condition(false, false, false), received);
+        assert_eq!(condition(true, false, false), sender);
+        assert_eq!(condition(false, true, false), sender.clone().or(received.clone()));
+        // Sent wins over saved, as for one account; spam over both.
+        assert_eq!(condition(true, true, false), sender);
+        assert_eq!(condition(false, false, true), received);
+        assert_eq!(condition(true, true, true), received);
     }
 
     #[test]
-    fn a_unified_delta_evicts_by_its_folder() {
-        let received = build_unified_delta_eviction_query("u", &UnifiedMailHeadersOptions::default(), "s");
-        assert!(received.sql.contains("AND (expunged = TRUE OR is_spam = TRUE)\n"));
-        // Any of the user's rows, whichever account they named.
-        assert!(!received.sql.contains("ANY("));
-        assert_eq!(received.values.len(), 2);
-        assert_eq!(text(&received.values[0]), "u");
-        assert_eq!(text(&received.values[1]), "s");
-        let eviction = |options: UnifiedMailHeadersOptions| build_unified_delta_eviction_query("u", &options, "s").sql;
-        let spam = eviction(UnifiedMailHeadersOptions { spam: true, ..Default::default() });
-        assert!(spam.contains("AND (expunged = TRUE OR is_spam = FALSE)\n"));
-        let saved = eviction(UnifiedMailHeadersOptions { saved: true, ..Default::default() });
-        assert!(saved.contains("AND (expunged = TRUE OR is_spam = TRUE OR saved = FALSE)\n"));
-        let sent = eviction(UnifiedMailHeadersOptions { sent: true, ..Default::default() });
-        assert_eq!(sent, received.sql);
-        // Spam wins over the other flags, as the list's do.
-        assert_eq!(eviction(UnifiedMailHeadersOptions { sent: true, saved: true, spam: true, ..Default::default() }), spam);
-    }
-
-    #[test]
-    fn account_stats_bind_the_domains_only_when_given() {
-        let own = vec!["bob.mail.test".to_string(), "example.org".to_string()];
-        let sent = build_account_stats_query("u", true, Some(&own), false, None);
-        assert!(sent.sql.contains("jsonb_array_elements(from_address)->>'address' as address"));
-        assert!(sent.sql.contains("AND lower(regexp_replace(address, '^.*@', '')) = ANY($2::text[])"));
-        assert_eq!(text(&sent.values[1]), r#"{"bob.mail.test","example.org"}"#);
-        assert_eq!(sent.values.len(), 2);
-        let spam = build_account_stats_query("u", true, None, true, None);
-        assert!(spam.sql.contains("COALESCE(envelope_to, '[]'::jsonb)"));
-        assert!(spam.sql.contains("AND is_spam = TRUE AND sent = FALSE"));
-        assert_eq!(spam.values.len(), 1);
-        // A viewer's read: the owner's rows of one domain, accounts on it.
-        let shared = vec!["example.org".to_string()];
-        let viewed = build_account_stats_query("u", false, Some(&shared), false, Some(&shared));
-        assert!(viewed.sql.contains("= ANY($2::text[])"));
-        assert!(viewed.sql.contains("= ANY($3::text[])"));
-        assert_eq!(viewed.values.len(), 3);
-        let search = build_search_account_stats_query("u", "term", Some(&own));
-        assert!(search.sql.contains("= ANY($3::text[])"));
-        assert_eq!(search.values.len(), 3);
-    }
-
-    #[test]
-    fn the_account_addresses_bind_as_the_account_stats_do() {
-        let own = vec!["bob.mail.test".to_string(), "example.org".to_string()];
-        let shared = vec!["example.org".to_string()];
-        for sent in [false, true] {
-            for scope in [None, Some(shared.as_slice())] {
-                let stats = build_account_stats_query("u", sent, Some(&own), false, scope);
-                let list = build_account_addresses_query("u", sent, Some(&own), scope);
-                assert_eq!(list.values, stats.values, "sent {sent}, scope {scope:?}");
-            }
-        }
-        let list = build_account_addresses_query("u", true, Some(&own), Some(&shared));
-        assert!(list.sql.contains("jsonb_array_elements(from_address)->>'address' as address"));
-        assert!(list.sql.contains("AND is_spam = FALSE"));
-        assert!(!list.sql.contains("COUNT("));
-        // The rows are scoped below the grouping, the addresses filtered by
-        // domain above it, and the grouping is kept apart from that filter.
-        let grouped = list.sql.find("GROUP BY address").unwrap();
-        assert!(list.sql.contains("WITH latest_by_address AS MATERIALIZED ("));
-        assert!(list.sql.find("= ANY($3::text[])").unwrap() < grouped);
-        assert!(list.sql.find("AND lower(regexp_replace(address, '^.*@', '')) = ANY($2::text[])").unwrap() > grouped);
-        assert!(list.sql.trim_end().ends_with("ORDER BY latest DESC"));
-        let received = build_account_addresses_query("u", false, None, None);
-        assert!(received.sql.contains("COALESCE(envelope_to, '[]'::jsonb)"));
-        assert!(!received.sql.contains("regexp_replace"));
-        assert_eq!(received.values.len(), 1);
-    }
-
-    #[test]
-    fn a_scoped_list_filters_to_its_domains_before_the_since() {
-        let options = GetMailHeadersOptions {
-            domains: Some(vec!["example.org".into()]),
-            since: Some("s".into()),
-            ..Default::default()
+    fn spam_wins_over_the_other_unified_folder_flags() {
+        let addresses = vec!["a@x.test".to_string()];
+        let spam = UnifiedMailHeadersOptions { spam: true, ..Default::default() };
+        let every = UnifiedMailHeadersOptions { sent: true, saved: true, spam: true, ..Default::default() };
+        let list = |options: &UnifiedMailHeadersOptions| {
+            build_unified_mail_headers_query("u", &addresses, options, Some(&["mail_id"]))
         };
-        let query = build_mail_headers_query("u", "a@example.org", &options, None);
-        assert!(query.sql.contains("= ANY($3::text[])"));
-        assert!(query.sql.contains("AND updated > $4"));
-        let eviction = build_delta_eviction_query("u", "a@example.org", &options, "s");
-        assert!(eviction.sql.contains("= ANY($4::text[])"));
-        assert_eq!(eviction.values.len(), 4);
+        assert_eq!(list(&every), list(&spam));
+        let eviction = |options: &UnifiedMailHeadersOptions| {
+            build_unified_delta_eviction_query("u", options, "2026-01-01T00:00:00Z")
+        };
+        assert_eq!(eviction(&every), eviction(&spam));
+        // Sent mail leaves its folder as received mail does.
+        let sent = UnifiedMailHeadersOptions { sent: true, ..Default::default() };
+        assert_eq!(eviction(&sent), eviction(&UnifiedMailHeadersOptions::default()));
     }
 }

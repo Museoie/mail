@@ -75,14 +75,20 @@ If you want to use this app only for receiving mails, skip this step.
 
 2. From source, for development
 
-   Set following values in `.env.local` file to configure PostgreSQL for development. You can install and run PostgreSQL locally or use the docker-compose setup.
+   The server keeps its data in one database on a hoie-database server. Run
+   one with Docker, and make the database once with the image's `database`
+   command (the password is the database's own):
 
    ```
-   POSTGRES_HOST=localhost  // PostgreSQL host address
-   POSTGRES_PORT=5432       // PostgreSQL port
-   POSTGRES_USER=postgres   // PostgreSQL username
-   POSTGRES_PASSWORD=inbox  // PostgreSQL password
-   POSTGRES_DATABASE=mail   // PostgreSQL database name
+   docker run -d --name mail-database -p 127.0.0.1:5454:5454 -e DATABASE_ADMIN_PASSWORD=inbox_admin hoie/database:0.1.5
+   docker exec -e DATABASE_PASSWORD=inbox mail-database database create --if-not-exists mail
+   ```
+
+   Then set the following value in `.env.local` file. The server creates its
+   tables itself.
+
+   ```
+   DATABASE_URL=database://mail:inbox@localhost:5454  // database://<database>:<password>@<host>:<port>
    ```
 
    Then run app using this command. It builds the server with Rust's `cargo`;
@@ -196,6 +202,106 @@ The image's command is unchanged: run bare, `mail-server` starts the server.
 From source, `bun run user …` still runs the commands, now through `cargo run`,
 and no longer loads `.env.local` by itself: run it as
 `bun --env-file=.env.local run user …`, like `bun run dev`.
+
+### Moving from PostgreSQL
+
+The server ran on PostgreSQL up to the release that moved it to
+hoie-database. A deployment moves its data across once, with
+`scripts/migrate-from-postgres.ts`, in two phases: it copies everything
+while the server still runs on Postgres, then, with the server stopped,
+copies only what changed since. So the server is down for the second phase,
+not for the whole copy. Postgres is only read, so going back is the previous
+image with the previous settings.
+
+1. Make the database (see "From source" above for the `database create`
+   command), then its schema with the new image. `mail-server migrate`
+   makes the tables and indexes and exits, without starting the server:
+
+   ```
+   DATABASE_URL=database://mail:<password>@<host>:5454 mail-server migrate
+   ```
+
+2. With the server still serving on Postgres, copy every table, from a
+   checkout of this repository after `bun install`, with the URL of the
+   Postgres database the server uses (its `POSTGRES_*` settings) and the new
+   database's:
+
+   ```
+   SOURCE_POSTGRES_URL=postgres://<user>:<password>@<host>:5432/<database> \
+   TARGET_DATABASE_URL=database://mail:<password>@<host>:5454 \
+   bun scripts/migrate-from-postgres.ts live <state file>
+   ```
+
+   It reads Postgres as of one moment, copies every table, then checks each:
+   the same number of rows on both sides, and the same values. When every
+   table matches, and only then, it writes the state file: each row's key and
+   the version of it that was copied, which step 4 reads. The file holds
+   every row's key (user ids, session ids, mailbox names), so only its owner
+   can read it; delete it once the move is done. Its time follows the size of
+   the mail bodies more than the number of mails.
+
+   It keeps a few megabytes in the database at a time, so it can run beside
+   other applications on a database with a small memory limit, such as
+   192M. A mail larger than that is written and read alone, and while it is
+   written the database holds about four times its size: about 110 MB for a
+   25 MB mail, on top of the 40 to 50 MB it holds itself. On a database
+   limited to 192M, a mail much over 30 MB would not fit; this gives the
+   largest, in bytes:
+
+   ```
+   SELECT max(octet_length(html) + octet_length(text)) FROM mails;
+   ```
+
+   It copies nothing when the Postgres database lacks a foreign key the new
+   schema has, because step 4 relies on Postgres having removed every row
+   under a removed one, as hoie-database does. A database the server made
+   has them all.
+3. Stop every copy of the server, so nothing changes in Postgres from here
+   on. Mail servers that send meanwhile can't deliver and try again later,
+   as they do for any outage.
+4. Copy what Postgres added, changed or removed since step 2, with the same
+   settings and state file:
+
+   ```
+   SOURCE_POSTGRES_URL=postgres://<user>:<password>@<host>:5432/<database> \
+   TARGET_DATABASE_URL=database://mail:<password>@<host>:5454 \
+   bun scripts/migrate-from-postgres.ts sync <state file>
+   ```
+
+   It prints, for each table, how many rows are new, changed and removed. It
+   reads every row's key in Postgres but reads in full only the new and
+   changed rows, writes those, and removes the rows Postgres removed. Then it
+   checks every table: the same keys on both sides, and the same values in
+   the rows it wrote. Its time follows the number of rows, and the size of
+   the changed ones.
+5. Replace the `POSTGRES_*` settings with `DATABASE_URL`, and start the
+   server.
+
+The script exits 0 when every table matches; 1 when one doesn't, or a row
+can't be copied or its change applied (it names each); and 2 when it can't
+start: its settings or arguments, a state file that is missing, unreadable
+or from another schema, a schema that differs, or a foreign key Postgres
+lacks. Postgres is only read, so when step 2 or 4 fails the server can
+serve on Postgres again (or go on doing so) while you drop the new database
+and start over from step 1.
+
+Run with no argument, the script copies and checks every table at once,
+with the server stopped for the whole copy and no state file: steps 2 to 4
+in one. A run of it that stopped part way can be run again.
+
+Two things differ from a copy as it is:
+
+- A value too long to index (an address, a Message-ID or a `References`
+  entry of more than about 1.8 KB) is shortened to a digest and its end, as
+  the server now stores one it receives. The script lists the mails it
+  shortens before it copies.
+- Each mail gets the subject key that threading by subject finds it by,
+  which Postgres computed itself. The script writes it as the server writes
+  it for a mail it receives, and checks it with the rest, so threading by
+  subject finds the copied mails from the first start.
+
+Once no deployment needs to go back, Postgres can go, and with it the script
+and `scripts/postgres-schema.sql`, which its test uses.
 
 ## 5. Enjoy!
 
@@ -361,8 +467,8 @@ bare `*@<EMAIL_DOMAIN>`, and offered a read-only `admin-ro` login through
    docker-compose run --rm mail mail-server user disable admin-ro
    ```
 
-   A container started another way needs the server's `POSTGRES_*` settings
-   and a network on which its database host resolves.
+   A container started another way needs the server's `DATABASE_URL` and a
+   network on which its database host resolves.
 
    Until an account owns `<EMAIL_DOMAIN>`, mail to `*@<EMAIL_DOMAIN>` is
    refused, and each boot warns about it.

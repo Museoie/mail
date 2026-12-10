@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use futures_util::future::{BoxFuture, FutureExt};
+use hoie_database_client::Query;
 use serde_json::{json, Map, Value};
 use tokio::time::Instant;
 
@@ -43,7 +44,7 @@ use crate::postgres::repositories::mails::imap::{
 };
 use crate::postgres::repositories::mails::imap_query::{DateKey, SizeKey, TextKey};
 use crate::postgres::repositories::mails::model::PartialMailModel;
-use crate::postgres::repositories::mails::table::{run_query, PreparedQuery};
+use crate::postgres::repositories::mails::table::run;
 use crate::postgres::repositories::mails::views::domain_view_for_destination;
 use crate::postgres::DbResult;
 use crate::util::get_random_id;
@@ -58,7 +59,7 @@ pub use crate::postgres::repositories::mails::imap_query::SimplifiedCriterion;
 // Mails
 // ---------------------------------------------------------------------------
 
-/// An address header: the list of mailboxes it names, as the JSONB column
+/// An address header: the list of mailboxes it names, as the JSON column
 /// holds it, and its text as received.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Address {
@@ -80,7 +81,7 @@ pub struct MailUid {
 ///
 /// `text_octets` and `html_octets` are `octet_length()` of the body columns.
 /// A caller that asks for them with `mail_id` and `user_id`, and not for
-/// `text` and `html`, can stream the bodies out of PostgreSQL with
+/// `text` and `html`, can stream the bodies out of the database with
 /// `pg_text_chunks` instead of loading them.
 ///
 /// Address lists, attachments and insight are the JSON documents their
@@ -402,7 +403,7 @@ fn build_account_list_query(
     sent: bool,
     domain_filter: &[String],
     scope_domains: Option<&[String]>,
-) -> PreparedQuery {
+) -> Query {
     crate::postgres::repositories::mails::http_query::build_account_addresses_query(
         user_id,
         sent,
@@ -419,7 +420,7 @@ async fn get_account_addresses(
     domain_filter: &[String],
     scope_domains: Option<&[String]>,
 ) -> Vec<String> {
-    match run_query(&build_account_list_query(user_id, sent, domain_filter, scope_domains)).await {
+    match run(build_account_list_query(user_id, sent, domain_filter, scope_domains)).await {
         Ok(result) => result
             .rows
             .iter()
@@ -947,18 +948,24 @@ mod golden;
 
 #[cfg(test)]
 mod tests {
-    use crate::postgres::Param;
     use super::*;
     use crate::imap::types::{SequenceRange, SequenceSet};
     use crate::imap::util::JsDate;
     use crate::postgres::repositories::mails::imap::testing::with_inline_reads;
+    use crate::postgres::repositories::mails::counters::build_uid_next_query;
     use crate::postgres::repositories::mails::imap_query::{
-        build_all_uids_query, build_first_unseen_uid_query, build_mails_by_range_query,
+        build_all_uids_query, build_first_unseen_uid_query, build_mails_by_range_query, build_search_mails_by_uid_query,
     };
     use crate::postgres::repositories::mails::table::script::{fault, rows, with_script};
+    use crate::postgres::Statement;
     use crate::util::get_domain;
 
     const USER_ID: &str = "11111111-1111-4111-8111-111111111111";
+
+    /// Whether `statement` is the one `expected` is.
+    fn is(statement: &Statement, expected: impl Into<Statement>) -> bool {
+        format!("{statement:?}") == format!("{:?}", expected.into())
+    }
 
     fn user(username: &str) -> SignedUser {
         SignedUser::new(Some(USER_ID.to_string()), Some(username.to_string()), Some(format!("{username}@example.com")))
@@ -975,10 +982,12 @@ mod tests {
         store_of("alice")
     }
 
+    #[allow(clippy::result_large_err)] // A scripted answer: `DbError` is as large as it is.
     fn no_rows() -> crate::postgres::DbResult<crate::postgres::repositories::mails::table::Rows> {
         rows(json!([]))
     }
 
+    #[allow(clippy::result_large_err)] // A scripted answer: `DbError` is as large as it is.
     fn addresses(list: &[&str]) -> crate::postgres::DbResult<crate::postgres::repositories::mails::table::Rows> {
         rows(Value::Array(list.iter().map(|address| json!({ "address": address })).collect()))
     }
@@ -1007,20 +1016,17 @@ mod tests {
         let (_, trace) = with_script(vec![no_rows(), no_rows(), no_rows()], store().list_mailboxes()).await;
         assert_eq!(trace.len(), 3);
         let domain = vec![format!("alice.{}", get_domain())];
-        assert_eq!(trace[0].values, vec![Param::from(USER_ID), Param::array(&domain)]);
-        assert_eq!(trace[1].values, vec![Param::from(USER_ID), Param::array(&domain)]);
-        assert!(trace[0].sql.contains("COALESCE(envelope_to, '[]'::jsonb)"));
-        assert!(trace[1].sql.contains("jsonb_array_elements(from_address)->>'address' as address"));
-        assert!(trace[0].sql.contains("= ANY($2::text[])"));
-        assert!(trace[2].sql.contains("FROM mailboxes"));
+        assert!(is(&trace[0], build_account_list_query(USER_ID, false, &domain, None)));
+        assert!(is(&trace[1], build_account_list_query(USER_ID, true, &domain, None)));
+        assert!(matches!(&trace[2], Statement::Query(query) if query.table == "mailboxes"));
     }
 
     #[tokio::test]
     async fn lists_the_primary_domain_it_was_opened_with() {
         let admin = Store::new(user("admin"), StoreScope::whole_store(&get_domain()));
         let (_, trace) = with_script(vec![no_rows(), no_rows(), no_rows()], admin.list_mailboxes()).await;
-        assert_eq!(trace[0].values, vec![Param::from(USER_ID), Param::array(&[get_domain()])]);
-        assert_eq!(trace[1].values, vec![Param::from(USER_ID), Param::array(&[get_domain()])]);
+        assert!(is(&trace[0], build_account_list_query(USER_ID, false, &[get_domain()], None)));
+        assert!(is(&trace[1], build_account_list_query(USER_ID, true, &[get_domain()], None)));
     }
 
     #[tokio::test]
@@ -1037,7 +1043,8 @@ mod tests {
         let (boxes, trace) = with_script(vec![no_rows(), no_rows()], scoped.list_mailboxes()).await;
         assert_eq!(boxes, SERVER_BOXES);
         assert_eq!(trace.len(), 2, "no mailboxes read");
-        assert_eq!(trace[0].values, vec![Param::from(USER_ID), Param::array(&domains), Param::array(&domains)]);
+        assert!(is(&trace[0], build_account_list_query(USER_ID, false, &domains, Some(&domains))));
+        assert!(is(&trace[1], build_account_list_query(USER_ID, true, &domains, Some(&domains))));
         assert!(scoped.is_domain_scoped());
         assert_eq!(scoped.get_primary_domain(), "example.org");
     }
@@ -1399,8 +1406,10 @@ mod tests {
         // An odd number of NOTs over ALL matches nothing.
         let (uids, trace) = with_script(vec![no_rows()], store().search("INBOX", &[criterion])).await;
         assert!(uids.is_empty());
-        assert!(trace[0].sql.contains("AND m.draft = FALSE AND FALSE\n"));
-        assert_eq!(trace[0].values, vec![Param::from(USER_ID), Param::from(false)]);
+        // The same statement as `NOT ALL`: INBOX's rows, and a condition
+        // no row meets.
+        let none = [SimplifiedCriterion::not(SimplifiedCriterion::bare("ALL"))];
+        assert!(is(&trace[0], build_search_mails_by_uid_query(USER_ID, None, false, &none, None).unwrap()));
     }
 
     // Store::get_first_unseen_uid
@@ -1409,7 +1418,8 @@ mod tests {
     async fn forwards_the_resolved_mailbox_for_inbox_and_returns_the_unseen_uid() {
         let (uid, trace) = with_script(vec![rows(json!([{ "uid": 42 }]))], store().get_first_unseen_uid("INBOX")).await;
         assert_eq!(uid, Some(42));
-        assert_eq!(trace, vec![build_first_unseen_uid_query(USER_ID, None, false, None)]);
+        assert_eq!(trace.len(), 1);
+        assert!(is(&trace[0], build_first_unseen_uid_query(USER_ID, None, false, None)));
     }
 
     #[tokio::test]
@@ -1532,7 +1542,7 @@ mod tests {
             Some(3.0),
             None,
         );
-        assert_eq!((trace[0].sql.as_str(), &trace[0].values), (expected.sql.as_str(), &expected.values));
+        assert!(is(&trace[0], expected.unwrap().query));
         assert_eq!(mails.len(), 1);
         assert_eq!(mails[0].0, "doc-1");
         assert_eq!(
@@ -1548,7 +1558,8 @@ mod tests {
         let (uids, trace) =
             with_script(vec![rows(json!([{ "uid": 4 }, { "uid": 8 }, { "uid": 15 }]))], store().get_all_uids("INBOX")).await;
         assert_eq!(uids, Some(vec![4, 8, 15]));
-        assert_eq!(trace, vec![build_all_uids_query(USER_ID, None, false, None)]);
+        assert_eq!(trace.len(), 1);
+        assert!(is(&trace[0], build_all_uids_query(USER_ID, None, false, None)));
     }
 
     // The repository never fails: it absorbs the fault, so a failed read and
@@ -1628,7 +1639,7 @@ mod tests {
         assert_eq!(uid_next.unwrap_err().code.as_deref(), Some("08006"));
         let (uid_next, trace) = with_script(vec![rows(json!([{ "uid_next": 17 }]))], store().get_uid_next("Trash")).await;
         assert_eq!(uid_next.unwrap(), 17);
-        assert_eq!(trace[0].values[1..4], [Param::from("mailbox"), Param::from("Trash"), Param::from(false)]);
+        assert!(is(&trace[0], build_uid_next_query(USER_ID, &UidScope::Mailbox { mailbox: "Trash".into() })));
     }
 
     // Store::mailbox_exists — propagates transient errors, case-insensitive for INBOX

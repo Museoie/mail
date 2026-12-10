@@ -1,66 +1,42 @@
-//! The account list against a real PostgreSQL: the addresses statement IMAP
+//! The account list against a real database: the addresses statement IMAP
 //! lists its account folders from names the accounts the account stats
 //! statement does, with the same latest mail and newest first, for every
 //! side, domain filter and scope. Addresses that share a latest mail, as the
 //! parties of one mail do, are in no particular order in either.
 //!
-//! Runs when `MAIL_TEST_POSTGRES=1` and reports itself skipped otherwise:
+//! Runs when `TEST_DATABASE_URL` names a database server's administrator,
+//! and reports itself skipped otherwise:
 //!
 //! ```bash
-//! MAIL_TEST_POSTGRES=1 cargo test --manifest-path src/server/Cargo.toml --test account_list_database
+//! TEST_DATABASE_URL='database://:admin@127.0.0.1:5454' cargo test --manifest-path src/server/Cargo.toml --test account_list_database
 //! ```
 //!
-//! The server is `MAIL_TEST_POSTGRES_HOST`, `_PORT`, `_USER`, `_PASSWORD`
-//! (default `postgres:postgres@127.0.0.1:5432`). The database
-//! `account_list_rs_<pid>` is created from `schema.json` and dropped at the
-//! end.
+//! The database `account_list_<pid>_<random>` is created with the server's
+//! schema and dropped at the end.
+
+mod common;
 
 use std::panic::{resume_unwind, AssertUnwindSafe};
-use std::time::Duration;
 
 use futures_util::FutureExt;
+use hoie_database_client::Query;
 use serde_json::Value;
 
-use mail_server::params;
+use common::database::{TestDatabase, SKIPPED};
 use mail_server::postgres::repositories::mails::http_query::{build_account_addresses_query, build_account_stats_query};
-use mail_server::postgres::repositories::mails::table::PreparedQuery;
-use mail_server::postgres::schema::schema;
-use mail_server::postgres::{pool, Param, Pool, PoolOptions, Row};
+use mail_server::postgres::schema;
+use mail_server::postgres::{pool, Executor, Param};
 
 const ONE: &str = "one.mail.test";
 const TWO: &str = "two.mail.test";
 
-fn setting(name: &str, default: &str) -> String {
-    std::env::var(format!("MAIL_TEST_POSTGRES_{name}")).unwrap_or_else(|_| default.to_string())
-}
-
-fn admin_pool() -> Pool {
-    Pool::new(PoolOptions {
-        host: setting("HOST", "127.0.0.1"),
-        port: setting("PORT", "5432").parse().expect("a port"),
-        user: setting("USER", "postgres"),
-        password: Some(setting("PASSWORD", "postgres")),
-        database: "postgres".to_string(),
-        max: 1,
-        connection_timeout: Duration::from_secs(5),
-        statement_timeout: Duration::from_secs(30),
-        query_timeout: Duration::from_secs(30),
-    })
-}
-
-async fn admin(sql: &str) {
-    let pool = admin_pool();
-    pool.query(sql, &[]).await.expect("the admin statement runs");
-    pool.end();
-}
-
-async fn rows(sql: &str, values: Vec<Param>) -> Vec<Row> {
-    pool().query(sql, &values).await.expect("the query runs").rows
-}
+/// 2026-01-01T00:00:00Z, in microseconds.
+const EPOCH_MICROS: i64 = 1_767_225_600_000_000;
+const HOUR_MICROS: i64 = 3_600_000_000;
 
 async fn new_user(username: &str) -> String {
-    let sql = "INSERT INTO users (username, password) VALUES ($1, 'not-a-digest') RETURNING user_id";
-    rows(sql, params![username]).await[0].text("user_id")
+    let insert = schema::table("users").insert(&[("username", username.into())]).returning(["user_id"]);
+    pool().first(insert).await.expect("the user is stored").expect("its id").text("user_id")
 }
 
 /// One stored mail: its address columns as JSON (`None` for NULL), its flags,
@@ -93,42 +69,35 @@ const PLAIN: Stored = Stored {
 
 fn json_column(value: Option<&str>) -> Param {
     match value {
-        Some(text) => {
-            serde_json::from_str::<Value>(text).expect("the column is JSON");
-            Param::from(text)
-        }
+        Some(text) => Param::Json(serde_json::from_str::<Value>(text).expect("the column is JSON")),
         None => Param::Null,
     }
 }
 
 async fn store(user_id: &str, mail: Stored<'_>) {
-    rows(
-        "INSERT INTO mails (user_id, message_id, from_address, to_address, cc_address, bcc_address, envelope_to,
-                            sent, is_spam, draft, expunged, date)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-                 timestamptz '2026-01-01T00:00:00Z' + $12::int * interval '1 hour')",
-        vec![
-            Param::from(user_id),
-            Param::from(format!("<{}@{user_id}>", mail.hour)),
-            json_column(mail.from),
-            json_column(mail.to),
-            json_column(mail.cc),
-            json_column(mail.bcc),
-            json_column(mail.envelope_to),
-            Param::from(mail.sent),
-            Param::from(mail.spam),
-            Param::from(mail.draft),
-            Param::from(mail.expunged),
-            Param::from(mail.hour),
-        ],
-    )
-    .await;
+    let insert = schema::table("mails").insert(&[
+        ("user_id", Param::from(user_id)),
+        ("message_id", Param::from(format!("<{}@{user_id}>", mail.hour))),
+        ("thread_subject_key", Param::from(schema::thread_subject_key(""))),
+        ("from_address", json_column(mail.from)),
+        ("to_address", json_column(mail.to)),
+        ("cc_address", json_column(mail.cc)),
+        ("bcc_address", json_column(mail.bcc)),
+        ("envelope_to", json_column(mail.envelope_to)),
+        ("sent", Param::from(mail.sent)),
+        ("is_spam", Param::from(mail.spam)),
+        ("draft", Param::from(mail.draft)),
+        ("expunged", Param::from(mail.expunged)),
+        ("date", Param::Timestamp(EPOCH_MICROS + i64::from(mail.hour) * HOUR_MICROS)),
+    ]);
+    pool().insert(insert).await.expect("the mail is stored");
 }
 
 /// Each listed address with its latest mail, in the order the statement
 /// lists them.
-async fn listed(query: PreparedQuery) -> Vec<(String, String)> {
-    rows(&query.sql, query.values).await.into_iter().map(|row| (row.text("address"), row.text("latest"))).collect()
+async fn listed(query: Query) -> Vec<(String, String)> {
+    let rows = pool().rows(query).await.expect("the query runs");
+    rows.into_iter().map(|row| (row.text("address"), row.text("latest"))).collect()
 }
 
 /// Whether the addresses are listed newest first. The times are ISO 8601 in
@@ -165,7 +134,9 @@ async fn seed(owner: &str, other: &str) {
         Stored { hour: 9, to: Some(r#"[{"name":"No Address"},{"address":"noat"}]"#), ..PLAIN },
         // A local part in capitals, listed apart from the lower-case one.
         Stored { hour: 5, to: Some(r#"[{"address":"A@one.mail.test"}]"#), ..PLAIN },
-        // A single party stored as an object rather than a list.
+        // A single party stored as an object rather than a list. Postgres
+        // read it as a one-party list; the database reads the parties of
+        // lists only, so it names no account, in the stats and the list alike.
         Stored { hour: 6, to: Some(r#"{"address":"obj@two.mail.test"}"#), ..PLAIN },
         // Received, but from one of the owner's own addresses.
         Stored {
@@ -262,7 +233,6 @@ async fn scenario() {
         [
             "a@one.mail.test",
             "e@two.mail.test",
-            "obj@two.mail.test",
             "A@one.mail.test",
             "odd@x@one.mail.test",
             "c@two.mail.test",
@@ -276,45 +246,30 @@ async fn scenario() {
     assert!(addresses(&unfiltered).contains(&"x@remote.example"), "{unfiltered:?}");
     // A mail stored before envelopes belongs to the domains its listed parties
     // name, so the one party stored as an object scopes to none.
+    assert!(!addresses(&unfiltered).contains(&"obj@two.mail.test"), "{unfiltered:?}");
     let scoped = listed(build_account_addresses_query(&owner, false, Some(&both), Some(&two))).await;
     assert_eq!(addresses(&scoped), ["e@two.mail.test", "c@two.mail.test"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_account_list_names_the_accounts_the_account_stats_do() {
-    if std::env::var("MAIL_TEST_POSTGRES").as_deref() != Ok("1") {
-        eprintln!("skipped: set MAIL_TEST_POSTGRES=1 to run against PostgreSQL");
+    let Some(database) = TestDatabase::create("account_list").await else {
+        eprintln!("{SKIPPED}");
         return;
-    }
-    let database = format!("account_list_rs_{}", std::process::id());
-    admin(&format!("DROP DATABASE IF EXISTS \"{database}\" WITH (FORCE)")).await;
-    admin(&format!("CREATE DATABASE \"{database}\"")).await;
+    };
     // The pool reads these on first use.
-    std::env::set_var("POSTGRES_HOST", setting("HOST", "127.0.0.1"));
-    std::env::set_var("POSTGRES_PORT", setting("PORT", "5432"));
-    std::env::set_var("POSTGRES_USER", setting("USER", "postgres"));
-    std::env::set_var("POSTGRES_PASSWORD", setting("PASSWORD", "postgres"));
-    std::env::set_var("POSTGRES_DATABASE", &database);
+    database.install();
     std::env::set_var("LOG_LEVEL", "error");
 
     let outcome = AssertUnwindSafe(async {
-        let schema = schema();
-        for table in &schema.tables {
-            pool().query(&table.create_sql, &[]).await.expect("the table is created");
-        }
-        for sql in &schema.search_vector_ddl {
-            pool().query(sql, &[]).await.expect("the search trigger is installed");
-        }
-        for index in &schema.indexes {
-            pool().query(&index.sql, &[]).await.expect("the index is created");
-        }
+        common::database::migrate().await;
         scenario().await
     })
     .catch_unwind()
     .await;
 
     pool().end();
-    admin(&format!("DROP DATABASE IF EXISTS \"{database}\" WITH (FORCE)")).await;
+    database.drop_now().await;
     if let Err(panic) = outcome {
         resume_unwind(panic);
     }
