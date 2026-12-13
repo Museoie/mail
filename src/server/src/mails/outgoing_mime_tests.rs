@@ -165,6 +165,48 @@ fn the_signature_goes_first_and_an_empty_line_ends_the_headers() {
     assert_eq!(composed.clone().into_bytes(None), b"Subject: Hi\r\n\r\nbody\r\n");
 }
 
+#[test]
+fn writing_out_moves_the_body_into_its_room_rather_than_copying_it() {
+    let mut body = Vec::with_capacity(1024);
+    body.extend_from_slice(b"body\r\n");
+    let at = body.as_ptr();
+    let written = Composed { headers: vec![("Subject".into(), "Hi".into())], body }.into_bytes(Some("v=1; b=x"));
+    assert_eq!(written.as_ptr(), at, "the same buffer");
+    assert!(written.capacity() - written.len() >= END_OF_DATA, "room for the end of data");
+    // A body with no room to spare gets the head's and the end of data's
+    // at once, so ending it doesn't grow it again.
+    let tight = Composed { headers: vec![("Subject".into(), "Hi".into())], body: b"body\r\n".to_vec() };
+    let written = tight.into_bytes(Some("v=1; b=x"));
+    assert!(written.capacity() - written.len() >= END_OF_DATA, "room for the end of data, made with the head's");
+}
+
+#[tokio::test]
+async fn the_size_bound_holds_the_message_written_out_and_signed_and_is_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("report");
+    std::fs::write(&file, [7u8; 100_000]).unwrap();
+    let mut with_files = message();
+    with_files.subject = json!("Ünïcödé ".repeat(40));
+    with_files.attachment = vec![MailgunAttachment {
+        path: file.to_string_lossy().into_owned(),
+        filename: "résumé.pdf".into(),
+        content_type: "application/pdf".into(),
+    }];
+    // Short display names come to several times their length encoded.
+    let mut many = message();
+    many.to = (0..250).map(|i| format!("é<a{i}@b>")).collect();
+    many.cc = Some((0..250).map(|i| format!("é<c{i}@d>")).collect::<Vec<_>>().join(","));
+    for message in [message(), with_files, many] {
+        let mailboxes = message.to.len() + message.cc.as_deref().map_or(0, |cc| cc.split(',').count()) + 1;
+        let bound = written_bound(&message).await.unwrap();
+        let composed = compose(&message, &FRAMING).await.unwrap();
+        assert!(composed.body.capacity() >= bound, "one buffer, sized once");
+        let written = composed.into_bytes(Some(&"x".repeat(SIGNATURE_ROOM - 20))).len() + END_OF_DATA;
+        assert!(written <= bound, "{written} > {bound}");
+        assert!(bound - written < 8 * 1024 + MAILBOX_ROOM * mailboxes, "{bound} is far above {written}");
+    }
+}
+
 /// Base64 the plain way: all of it, then cut into lines.
 fn base64_whole_then_cut(bytes: &[u8]) -> String {
     let encoded = BASE64.encode(bytes);
@@ -175,7 +217,9 @@ fn base64_whole_then_cut(bytes: &[u8]) -> String {
 fn base64_is_written_line_by_line_as_if_cut_from_the_whole() {
     let bytes: Vec<u8> = (0..=255u8).cycle().take(BASE64_LINE_BYTES * 3 + 5).collect();
     for len in [0, 1, 2, 3, BASE64_LINE_BYTES - 1, BASE64_LINE_BYTES, BASE64_LINE_BYTES + 1, bytes.len()] {
-        let lines = base64_lines(&bytes[..len]);
+        let mut lines = Vec::new();
+        push_base64_lines(&mut lines, &bytes[..len]);
+        let lines = String::from_utf8(lines).unwrap();
         assert_eq!(lines, base64_whole_then_cut(&bytes[..len]), "{len}");
         assert_eq!(lines.len(), base64_lines_len(len), "{len}");
     }
