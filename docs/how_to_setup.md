@@ -785,3 +785,70 @@ that single sign-on created have no password anyone knows: they set one with
 **Forgot your password?**, which mails a link to the account's address (for an
 account created without an email address from the provider, that is its own
 mailbox, which its owner cannot read until they can sign in again).
+
+## Connect an AI agent (optional)
+
+Mail is an MCP server, so any agent that speaks the Model Context Protocol
+(Claude, ChatGPT, Cursor, VS Code, Claude Code, and others) can read and search
+your mail. Nothing needs turning on: the server answers at `/mcp`, and agents
+register themselves.
+
+Give the agent `https://<APP_HOSTNAME>/mcp` (for example
+`https://mail.example.com/mcp`) as a remote MCP server: in Claude, **Settings →
+Connectors → Add custom connector**; in Claude Code,
+`claude mcp add --transport http mail https://mail.example.com/mcp`; elsewhere,
+wherever the agent adds an HTTP (Streamable HTTP) MCP server with OAuth. The
+agent opens Mail's consent page, which names where the access will go: allow
+only if you started connecting from there. With single sign-on on, leave any
+username and password fields empty and press **Allow**: it asks you to sign in
+at the provider, even if you are signed in there already, to confirm the
+account the connection is for. Otherwise, enter your username and password and
+press **Allow**, or leave them empty to connect the account this browser is
+signed in to Mail as.
+
+The connector reads only. Its tools search mail, list a folder's messages
+(all accounts, or one address), read a message's text and the names of its
+attachments, follow its conversation, and list the accounts with their counts.
+It sees what you see in the web app, domains shared with you included. It
+cannot send, delete, move or flag anything, and reading a message through it
+leaves the message unread.
+
+How it signs in:
+
+- Discovery is at `/.well-known/oauth-protected-resource` and
+  `/.well-known/oauth-authorization-server`; clients register themselves at
+  `/oauth/register`, and the consent page and tokens are at
+  `/oauth/authorize` and `/oauth/token` (authorization code with PKCE, and
+  refresh). A reverse proxy has to pass those paths and `/mcp` to the app,
+  as it passes everything else.
+- Any agent may register. It names where the consent page sends the browser
+  back: an `https` web callback, a loopback address (an agent on your own
+  machine), or an app's own link scheme such as `cursor://` (a desktop agent).
+  Schemes that run script or read files (`javascript:`, `data:`, `file:` and
+  the like) and plain `http` off this computer are refused. To serve known
+  agents only, list their exact callbacks in `MCP_REDIRECT_URIS`: then only
+  those, and loopback addresses, are allowed.
+- The URLs those documents name start with `https://<APP_HOSTNAME>`. Set
+  `APP_URL` when the web app is served at another origin.
+- Client ids, codes and tokens are values the server signs with a key
+  derived from `SECRET`. An access token lasts an hour. A connection lasts
+  thirty days from the moment you press **Allow**, however often the client
+  refreshes it; then connect again.
+- A connection made through single sign-on gets a provider sign-in of its
+  own, separate from your browser's: signing out of Mail in the browser
+  leaves it connected. The server keeps that sign-in in the `sessions` table
+  under an id starting `connector:`, and re-checks it with the provider every
+  ten minutes, as it does a web session. A refused re-check ends the
+  connection; while the provider cannot be reached, the connection keeps
+  working for up to an hour past the due re-check. The provider ending that
+  sign-in (`session.ended`) ends the connection too.
+- A connection ends early, as a web session would, when you change your
+  password, when the provider removes you under single sign-on, or when the
+  way you signed in on the consent page is turned off: password sign-in (for
+  a connection made with a password) or single sign-on (for one made through
+  it). Changing `SECRET` ends every connection at once.
+- Removing the connector in the agent stops the agent using it. The tokens it held
+  are not revoked on their own: they stop working when the connection's
+  thirty days run out, or at once when you change your password. A
+  connection made through single sign-on also ends when you sign out at the
+  provider.
