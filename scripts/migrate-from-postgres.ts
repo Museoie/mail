@@ -386,11 +386,11 @@ export function batches<T>(rows: T[], bytes: (row: T) => number): T[][] {
 // A row's size as `bytesOf` counts its values, reckoned by each side without
 // reading them: Postgres's octet_length reads a large text's header, and
 // hoie-database's its reference. A JSON document is turned into text to be
-// measured, as the copy sends it; a derived value is an MD5's hex.
+// measured, as the copy sends it; a derived text is an MD5's hex.
 export function sourceSize(table: Table): string {
   return table.columns
     .map((c) => {
-      if (derivedOf(table.name, c.name)) return "32";
+      if (derivedOf(table.name, c.name)) return c.type.kind === "text" ? "32" : "16";
       if (c.type.kind === "text") return `coalesce(octet_length(${ident(c.name)})::bigint, 16)`;
       if (c.type.kind === "json") return `coalesce(octet_length(${ident(c.name)}::text)::bigint, 16)`;
       return "16";
@@ -549,9 +549,13 @@ export function threadSubjectKey(subject: string): string {
 }
 
 // Columns the target has and Postgres didn't, which the copy writes as the
-// server's writer would: computed from another column of the row.
-export const DERIVED: Record<string, { from: string; value: (from: string) => string }> = {
+// server's writer would: computed from another column of the row, or, with
+// no `from`, the same for every row.
+export const DERIVED: Record<string, { from?: string; value: (from: string) => Value }> = {
   "mails.thread_subject_key": { from: "subject", value: threadSubjectKey },
+  // The INBOX UID of a sent mail its owner addressed to themselves. Postgres
+  // filed none into INBOX, and the server writes 0 for every other mail.
+  "mails.uid_inbox": { value: () => 0n },
 };
 const derivedOf = (table: string, column: string) => DERIVED[`${table}.${column}`];
 
@@ -566,7 +570,7 @@ export function sourceColumns(table: Table): Column[] {
 export function rowValues(table: Table, raw: SourceRow): (Value | JsonText)[] {
   return table.columns.map((c) => {
     const derived = derivedOf(table.name, c.name);
-    return derived ? derived.value(String(raw[derived.from] ?? "")) : targetValue(c, raw[c.name]);
+    return derived ? derived.value(derived.from === undefined ? "" : String(raw[derived.from] ?? "")) : targetValue(c, raw[c.name]);
   });
 }
 
@@ -769,9 +773,10 @@ function partSize(table: Table, key: ast.IndexKeySpec): { sql: string; most?: nu
   if (expr.kind === "column") {
     const column = table.columns.find((c) => c.name === expr.name);
     if (!column) throw new Error(`no column ${expr.name}`);
-    // A derived column holds a hex MD5, 32 characters.
-    if (derivedOf(table.name, column.name)) return { sql: "35", most: 35 };
     const fixed = FIXED[column.type.kind];
+    // A derived column holds a hex MD5, 32 characters, or a value of a
+    // fixed size.
+    if (derivedOf(table.name, column.name)) return fixed === undefined ? { sql: "35", most: 35 } : { sql: String(fixed), most: fixed };
     if (fixed !== undefined) return { sql: column.nullable ? `CASE WHEN ${ident(column.name)} IS NULL THEN 1 ELSE ${fixed} END` : String(fixed), most: fixed };
     if (column.type.kind === "text") {
       const c = ident(column.name);
@@ -784,6 +789,17 @@ function partSize(table: Table, key: ast.IndexKeySpec): { sql: string; most?: nu
   // An expression's value is keyed as what it gives: lower(name) a text.
   if (expr.kind === "call" && (expr.func === "lower" || expr.func === "upper") && expr.args[0]?.kind === "column") {
     return textSize(`${expr.func}(${ident(expr.args[0].name)})`);
+  }
+  // A CASE gives one of its values: when each is a fixed-size column, at
+  // most the largest, as the INBOX UID of mails_user_inbox_uid,
+  // when(sent, uid_inbox, uid_domain).
+  if (expr.kind === "case") {
+    const values = [...expr.branches.map((b) => b.then), expr.otherwise];
+    const sizes = values.map((v) => (v?.kind === "column" ? FIXED[table.columns.find((c) => c.name === v.name)?.type.kind ?? "text"] : undefined));
+    if (sizes.every((size) => size !== undefined)) {
+      const most = Math.max(...(sizes as number[]));
+      return { sql: String(most), most };
+    }
   }
   throw new Error(`no size for the key ${JSON.stringify(expr)}`);
 }

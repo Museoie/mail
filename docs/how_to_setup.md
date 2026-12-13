@@ -327,6 +327,24 @@ Two things differ from a copy as it is:
 Once no deployment needs to go back, Postgres can go, and with it the script
 and `scripts/postgres-schema.sql`, which its test uses.
 
+### Upgrading to a version that shows mail sent to oneself in INBOX
+
+Mail a user sends to one of their own addresses now shows in mail apps in
+INBOX and in that address's box, as well as in Sent, as the web app shows it.
+Mail sent to oneself before the upgrade stays in Sent alone in mail apps.
+
+The upgrade adds a column and two indexes to `mails`. The server adds them
+as it starts, before it opens its ports, so on a large database its first
+start takes longer. To add them ahead, stop the server and run, with the new
+image:
+
+```
+docker-compose run --rm mail mail-server migrate
+```
+
+Don't run it beside a running server: writes to `mails` wait while the
+indexes are built.
+
 ## 5. Enjoy!
 
 The server listens on port 3004. Serve it to browsers over HTTPS through a

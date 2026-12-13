@@ -28,6 +28,7 @@ import {
   type ast,
   type Db,
   type Value,
+  when,
 } from "@hoie/database-client";
 import { SQL } from "bun";
 import { createHash } from "node:crypto";
@@ -405,11 +406,13 @@ describe("copyOrder", () => {
     expect(() => copyOrder([pointing("a", "b"), pointing("b", "a")])).toThrow("the foreign keys of a, b form a cycle");
   });
 
-  test("reads every column from Postgres but the target's own thread_subject_key, which it computes", () => {
-    expect(sourceColumns(SMALL.mails).map((c) => c.name)).toEqual(SMALL.mails.columns.map((c) => c.name).filter((c) => c !== "thread_subject_key"));
+  test("reads every column from Postgres but the target's own thread_subject_key and uid_inbox, which it writes itself", () => {
+    expect(sourceColumns(SMALL.mails).map((c) => c.name)).toEqual(SMALL.mails.columns.map((c) => c.name).filter((c) => c !== "thread_subject_key" && c !== "uid_inbox"));
     expect(sourceColumns(SMALL.users)).toEqual(SMALL.users.columns);
-    expect(Object.keys(DERIVED)).toEqual(["mails.thread_subject_key"]);
+    expect(Object.keys(DERIVED)).toEqual(["mails.thread_subject_key", "mails.uid_inbox"]);
     expect(DERIVED["mails.thread_subject_key"]!.from).toBe("subject");
+    expect(DERIVED["mails.uid_inbox"]!.from).toBeUndefined();
+    expect(DERIVED["mails.uid_inbox"]!.value("")).toBe(0n);
   });
 });
 
@@ -678,6 +681,25 @@ describe("keyChecks", () => {
     expect(mails.mails_recipient).toEqual([`17 + ${most(`(${address("to_address")}) UNION ALL (${name})`)} + 9 + 17 + 17`, 1900]);
     const reference = `SELECT CASE WHEN jsonb_typeof(e) = 'string' THEN least(octet_length((e #>> '{}')), 1800) ELSE octet_length((e #>> '{}')) END FROM ${elements("reference_ids")}`;
     expect(mails.mails_reference).toEqual([`17 + ${most(reference)} + 17`, 1900]);
+  });
+
+  test("needs no check for a CASE of fixed-size columns, as mails_user_inbox_uid keys", () => {
+    const inbox = new TableDef("inbox")
+      .column(new ColumnDef("id", Type.Uuid))
+      .column(new ColumnDef("sent", Type.Bool))
+      .column(new ColumnDef("a", Type.Int))
+      .column(new ColumnDef("b", Type.Int))
+      .primaryKey(["id"])
+      .index(new IndexDef("inbox_uid").on(["id"]).onExpr(when(col("sent"), col("a"), col("b")))).spec;
+    expect(sizes(inbox)).toEqual({});
+    const mixed = new TableDef("mixed")
+      .column(new ColumnDef("id", Type.Uuid))
+      .column(new ColumnDef("sent", Type.Bool))
+      .column(new ColumnDef("a", Type.Int))
+      .column(new ColumnDef("t", Type.Text))
+      .primaryKey(["id"])
+      .index(new IndexDef("mixed_value").onExpr(when(col("sent"), col("a"), col("t")))).spec;
+    expect(() => keyChecks(mixed)).toThrow("can't tell how long the keys of mixed's mixed_value are");
   });
 
   test("names a key it can't size", () => {
@@ -1144,7 +1166,7 @@ function seed(table: Table, c: Column, row: number, pgType: string, maxLength: n
 const asCopied = (t: Table, values: Record<string, unknown>): unknown[] =>
   t.columns.map((c) => {
     const derived = DERIVED[`${t.name}.${c.name}`];
-    return derived ? derived.value(String(values[derived.from])) : values[c.name];
+    return derived ? derived.value(derived.from === undefined ? "" : String(values[derived.from])) : values[c.name];
   });
 
 // Two rows in each table (see `seed`), parents first, so each foreign key
@@ -1336,6 +1358,9 @@ describe.skipIf(!POSTGRES_URL || !DATABASE_URL)("a copy from Postgres", () => {
     expect(mails).not.toContain("thread_subject_key");
     // Every row has one: the copy writes it.
     expect(table("mails").columns.find((c) => c.name === "thread_subject_key")).toMatchObject({ type: { kind: "text" }, nullable: false, default: null });
+    // Postgres filed no sent mail into INBOX: the copy writes 0.
+    expect(mails).not.toContain("uid_inbox");
+    expect(table("mails").columns.find((c) => c.name === "uid_inbox")).toMatchObject({ type: { kind: "int" } });
     for (const t of tables.filter((x) => x.name !== "mails")) expect(sourceColumns(t)).toEqual(t.columns);
     expect(keyChecks(table("mails")).map((c) => c.name)).toEqual(["mails_user_message_unique", "mails_user_in_reply_to", "mails_recipient", "mails_sender", "mails_reference"]);
     expect(keyChecks(table("users")).map((c) => c.name)).toEqual(["users_username_key", "users_auth_sub_key", "users_email_lower"]);
