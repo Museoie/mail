@@ -239,7 +239,8 @@ guide as of that commit. Upgrade further only once the move is done.
 
 Mail a user sends to one of their own addresses now shows in mail apps in
 INBOX and in that address's box, as well as in Sent, as the web app shows it.
-Mail sent to oneself before the upgrade stays in Sent alone in mail apps.
+Mail sent to oneself before the upgrade stays in Sent alone in mail apps,
+until it is filed once, by hand (below).
 
 The upgrade adds a column and two indexes to `mails`. The server adds them
 as it starts, before it opens its ports, so on a large database its first
@@ -252,6 +253,31 @@ docker-compose run --rm mail mail-server migrate
 
 Don't run it beside a running server: writes to `mails` wait while the
 indexes are built.
+
+To file the mail sent to oneself before the upgrade, run the one-off repair
+once, from a checkout of this repository at the release it came with,
+against the server's database. It may run beside the server. It builds with
+Rust's `cargo`, as the server does from source (`src/server/README.md` lists
+what that needs):
+
+```
+cd src/server
+DATABASE_URL=database://mail:<password>@<host>:5454 cargo run --release --locked --example file_sent_to_self -- --dry-run
+DATABASE_URL=database://mail:<password>@<host>:5454 cargo run --release --locked --example file_sent_to_self
+```
+
+The first counts what it would file and writes nothing; the second files
+it. It files the copy the server kept of each mail it sent; a mail app's
+own copy in Sent, appended or moved there, stays where the app put it, as
+the server leaves it. A mail that came back as a mail of its own, which
+INBOX shows already, is passed over: one that went out through Mailgun when
+its copy is still stored, and every one that went out through the provider
+the server used before Mailgun, as its copy can't be found. Each mail
+gets an INBOX UID above those already there, as a new delivery gets, and is
+filed with its account box entry in one write, or not at all. The repair
+prints how many it filed and passed over. Run again, it files nothing.
+It exits 1 when it can't reach the database or can't file an account's
+mail, naming the accounts by user id; run it again.
 
 ## 5. Enjoy!
 
