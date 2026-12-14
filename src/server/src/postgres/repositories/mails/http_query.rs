@@ -28,7 +28,8 @@ use super::domain_scope::{address_on, mail_in_domains};
 use super::highlight::marked;
 use crate::postgres::Param;
 use crate::postgres::schema::{
-    self, recipient_addresses, sender_addresses, INDEX_MAILS_RECIPIENT, INDEX_MAILS_SEARCH, INDEX_MAILS_SENDER,
+    self, counted_for_accounts, recipient_addresses, sender_addresses, INDEX_MAILS_RECEIVED_ACCOUNTS,
+    INDEX_MAILS_RECIPIENT, INDEX_MAILS_SEARCH, INDEX_MAILS_SENDER, INDEX_MAILS_SENT_ACCOUNTS, INDEX_MAILS_SPAM_ACCOUNTS,
     INDEX_MAILS_USER_DATE, INDEX_MAILS_USER_UPDATED,
 };
 
@@ -528,22 +529,30 @@ pub fn build_search_marks_query(user_id: &str, ids: &[String], search_term: &str
     Some(marks.into_iter().fold(rows, |rows, (name, marked)| rows.select(name, marked)))
 }
 
-/// `rows` seen once per distinct address of `expansion` (a mail counts once
-/// per address it names), kept to the addresses on `domain_filter`, grouped
-/// by address.
-fn by_address(rows: Query, expansion: Expr, domain_filter: Option<&[String]>) -> Query {
-    let mut rows = rows.each("address", expansion).filter(col("address").is_not_null());
+/// `rows`, each with an `address`, kept to those that have one and, with
+/// `domain_filter`, to the addresses on those domains.
+fn on_domains(rows: Query, domain_filter: Option<&[String]>) -> Query {
+    let mut rows = rows.filter(col("address").is_not_null());
     if let Some(domains) = domain_filter {
         // Postgres compared `lower(<after the last @>)` with each name, so a
         // name with an upper-case letter matched nothing.
         let names = domains.iter().filter(|name| **name == name.to_lowercase());
         rows = rows.filter(any(names.map(|name| address_on(col("address"), name))));
     }
-    rows.group_by([col("address")])
+    rows
+}
+
+/// `rows` seen once per distinct address of `expansion` (a mail counts once
+/// per address it names), kept to the addresses on `domain_filter`, grouped
+/// by address.
+fn by_address(rows: Query, expansion: Expr, domain_filter: Option<&[String]>) -> Query {
+    on_domains(rows.each("address", expansion), domain_filter).group_by([col("address")])
 }
 
 /// [`by_address`] with the counts: `address`, `count`, `unread`,
-/// `saved_count` and `latest`, the newest mail's date, newest first.
+/// `saved_count` and `latest`, the newest mail's date, newest first, and
+/// addresses whose newest mails share a date in address order, as the
+/// summary gives them.
 fn grouped_by_address(rows: Query, expansion: Expr, domain_filter: Option<&[String]>) -> Query {
     by_address(rows, expansion, domain_filter)
         .select("address", col("address"))
@@ -552,22 +561,18 @@ fn grouped_by_address(rows: Query, expansion: Expr, domain_filter: Option<&[Stri
         .select("saved_count", count().filter(col("saved").eq(true)))
         .select("latest", max(col("date")))
         .order_by(max(col("date")).desc())
+        .order_by(col("address"))
 }
 
 /// Which mails an account statement reads, and the addresses it reads them
 /// under, shared by the account stats and the account list so the two always
-/// name the same accounts.
+/// name the same accounts. [`account_summary`] keeps the same over every
+/// mail of the user's.
 fn account_rows(user_id: &str, sent: bool, spam_only: bool, scope_domains: Option<&[String]>) -> (Query, Expr) {
     let mails = schema::table("mails");
     let mut rows = Query::table("mails")
         .index(INDEX_MAILS_USER_DATE, KeyRange::eq([mails.val("user_id", user_id)]))
-        .filter(col("expunged").eq(false))
-        .filter(col("draft").eq(false));
-    rows = if spam_only {
-        rows.filter(col("is_spam").eq(true)).filter(col("sent").eq(false))
-    } else {
-        rows.filter(col("is_spam").eq(false))
-    };
+        .filter(counted_for_accounts(spam_only));
     if let Some(domains) = scope_domains {
         rows = rows.filter(mail_in_domains(domains));
     }
@@ -575,13 +580,53 @@ fn account_rows(user_id: &str, sent: bool, spam_only: bool, scope_domains: Optio
     (rows, expansion)
 }
 
-/// The accounts (addresses) a store holds mail for, with their counts.
+/// The account statement of [`account_rows`] over every mail of the user's,
+/// as the database keeps it: one row per address, with the columns
+/// `user_id`, `address`, `count`, `unread`, `saved_count` and `latest`,
+/// kept to the addresses on `domain_filter`. A read costs the user's
+/// accounts, not their mails.
+fn account_summary(user_id: &str, sent: bool, spam_only: bool, domain_filter: Option<&[String]>) -> Query {
+    let mails = schema::table("mails");
+    let index = if spam_only {
+        INDEX_MAILS_SPAM_ACCOUNTS
+    } else if sent {
+        INDEX_MAILS_SENT_ACCOUNTS
+    } else {
+        INDEX_MAILS_RECEIVED_ACCOUNTS
+    };
+    let accounts = Query::table("mails").index(index, KeyRange::eq([mails.val("user_id", user_id)]));
+    on_domains(accounts, domain_filter)
+}
+
+/// The accounts (addresses) a store holds mail for, with their counts:
+/// `address`, `count`, `unread`, `saved_count` and `latest`, newest mail
+/// first, then by address.
 ///
 /// `domain_filter` keeps the addresses on those domains, so the external
 /// correspondents a mail names are not listed as accounts. `scope_domains`
 /// keeps only the mail of those domains, for a viewer reading one domain of
-/// the owner's.
+/// the owner's: that read counts the rows
+/// ([`build_account_stats_over_rows_query`]), and every other reads the
+/// summary the database keeps.
 pub fn build_account_stats_query(
+    user_id: &str,
+    sent: bool,
+    domain_filter: Option<&[String]>,
+    spam_only: bool,
+    scope_domains: Option<&[String]>,
+) -> Query {
+    if scope_domains.is_some() {
+        return build_account_stats_over_rows_query(user_id, sent, domain_filter, spam_only, scope_domains);
+    }
+    account_summary(user_id, sent, spam_only, domain_filter)
+        .columns(["address", "count", "unread", "saved_count", "latest"])
+        .order_by(col("latest").desc())
+        .order_by(col("address"))
+}
+
+/// [`build_account_stats_query`] counted over the rows: what a scoped read
+/// gives, and what the summary is held to (`tests/account_list_database.rs`).
+pub fn build_account_stats_over_rows_query(
     user_id: &str,
     sent: bool,
     domain_filter: Option<&[String]>,
@@ -593,21 +638,27 @@ pub fn build_account_stats_query(
 }
 
 /// The addresses of [`build_account_stats_query`] (not the spam view), in
-/// its order, newest mail first, without the counts: `address` and
-/// `latest`. The account list IMAP derives its account folders from, read
-/// on every LIST and on every existence check that has no recent listing to
-/// go by.
+/// its order, without the counts: `address` and `latest`. The account list
+/// IMAP derives its account folders from, read on every LIST and on every
+/// existence check that has no recent listing to go by.
 pub fn build_account_addresses_query(
     user_id: &str,
     sent: bool,
     domain_filter: Option<&[String]>,
     scope_domains: Option<&[String]>,
 ) -> Query {
+    if scope_domains.is_none() {
+        return account_summary(user_id, sent, false, domain_filter)
+            .columns(["address", "latest"])
+            .order_by(col("latest").desc())
+            .order_by(col("address"));
+    }
     let (rows, expansion) = account_rows(user_id, sent, false, scope_domains);
     by_address(rows, expansion, domain_filter)
         .select("address", col("address"))
         .select("latest", max(col("date")))
         .order_by(max(col("date")).desc())
+        .order_by(col("address"))
 }
 
 /// The received accounts of the mails matching `search_term`, as
@@ -623,6 +674,8 @@ pub fn build_search_account_stats_query(user_id: &str, search_term: &str, domain
 
 #[cfg(test)]
 mod tests {
+    use hoie_database_client::Access;
+
     use super::*;
 
     #[test]
@@ -680,6 +733,44 @@ mod tests {
             "Mon, 01 Jun 0000 00:00:00 GMT",
         ] {
             assert_eq!(postgres_time(refused), None, "{refused}");
+        }
+    }
+
+    /// The index `query` reads, which must be the user's own range of it,
+    /// and whether it groups rows.
+    fn reads(query: &Query, user_id: &str) -> (String, bool) {
+        let Access::Index { index, ranges, reverse: false } = &query.access else {
+            panic!("an unexpected way in: {:?}", query.access);
+        };
+        assert_eq!(ranges, &[KeyRange::eq([schema::table("mails").val("user_id", user_id)])], "{index}");
+        (index.clone(), !query.group_by.is_empty())
+    }
+
+    #[test]
+    fn an_unscoped_account_list_reads_its_summary_and_a_scoped_one_the_rows() {
+        let user = "11111111-1111-1111-1111-111111111111";
+        let domains = ["one.mail.test".to_string()];
+        for domain_filter in [None, Some(&domains[..])] {
+            for (sent, spam_only, summary) in [
+                (false, false, INDEX_MAILS_RECEIVED_ACCOUNTS),
+                (true, false, INDEX_MAILS_SENT_ACCOUNTS),
+                (false, true, INDEX_MAILS_SPAM_ACCOUNTS),
+                (true, true, INDEX_MAILS_SPAM_ACCOUNTS),
+            ] {
+                let stats = |scope| build_account_stats_query(user, sent, domain_filter, spam_only, scope);
+                assert_eq!(reads(&stats(None), user), (summary.to_string(), false), "{sent} {spam_only}");
+                assert_eq!(reads(&stats(Some(&domains)), user), (INDEX_MAILS_USER_DATE.to_string(), true));
+                assert_eq!(
+                    stats(Some(&domains)),
+                    build_account_stats_over_rows_query(user, sent, domain_filter, spam_only, Some(&domains))
+                );
+                if spam_only {
+                    continue;
+                }
+                let addresses = |scope| build_account_addresses_query(user, sent, domain_filter, scope);
+                assert_eq!(reads(&addresses(None), user), (summary.to_string(), false), "{sent}");
+                assert_eq!(reads(&addresses(Some(&domains)), user), (INDEX_MAILS_USER_DATE.to_string(), true));
+            }
         }
     }
 
