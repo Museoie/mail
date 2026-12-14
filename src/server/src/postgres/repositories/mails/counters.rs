@@ -11,7 +11,7 @@
 //! let next = get_uid_next(user_id, &UidScope::Domain { sent: false }).await?; // only reads
 //! ```
 
-use hoie_database_client::{coalesce, col, greatest, max, scalar, val, Delete, Expr, Insert, KeyRange, Query, PRIMARY};
+use hoie_database_client::{coalesce, col, greatest, max, scalar, val, Bound, Delete, Expr, Insert, KeyRange, Query, PRIMARY};
 use serde_json::{json, Value};
 
 use super::domain_scope::mail_in_domains_on_side;
@@ -120,6 +120,39 @@ fn mailboxes_seed(user_id: &str, mailboxes: &[&str]) -> Seed {
     Seed { highest: highest.collect() }
 }
 
+/// The kind of the counter an account's boxes take their UIDs from, keyed
+/// by [`account_counter_scope`].
+///
+/// A kind of its own, not [`PER_ADDRESS_COUNTER_KIND`]'s: a folder's name
+/// may be a whole address (`alerts@mydomain.test`), which is the key of an
+/// old counter for another box. Under one kind, the folder's first
+/// reservation would meet that row and carry on from its count, below the
+/// folder's own UIDs, without reading its seed.
+const ACCOUNT_COUNTER_KIND: &str = "account_box";
+
+/// The kind of the counters an account's boxes took their UIDs from before,
+/// one per address, keyed by the whole address. Nothing writes them now;
+/// [`per_address_counters_highest`] reads them.
+const PER_ADDRESS_COUNTER_KIND: &str = "account";
+
+/// The scope of the counter an account's boxes take their UIDs from: the
+/// account with its domain taken off, after its last `@`.
+///
+/// - For an address, that is its local part, which names its boxes
+///   (`INBOX/accounts/<local>`, `Sent Messages/accounts/<local>`, as
+///   `account_to_box` names them). An owner's addresses that share a local
+///   part on different domains share those boxes, so they share the
+///   counter: keyed by the whole address, two counters would hand out the
+///   same UID in one box.
+/// - For a folder the owner made, which the IMAP side names as
+///   `<folder>@<domain>` (`box_to_account`), it is the folder's own name,
+///   `@` and all: folders named `alerts@github.example` and
+///   `alerts@gitlab.example` each keep a counter of their own, so neither's
+///   UIDNEXT moves when the other gets mail.
+fn account_counter_scope(account: &str) -> &str {
+    account.rsplit_once('@').map_or(account, |(local, _)| local)
+}
+
 /// Seed for a per-account sequence, shared by the reservation and the peek.
 ///
 /// Sources from `mail_mailbox_uid.uid`, the authoritative per-mailbox UID
@@ -127,25 +160,58 @@ fn mailboxes_seed(user_id: &str, mailboxes: &[&str]) -> Seed {
 /// sent): the per-account path `INBOX/accounts/<local>` or
 /// `Sent Messages/accounts/<local>`, plus the raw local part for
 /// user-created mailboxes, where the write side stores the box name
-/// unchanged.
+/// unchanged. And from the counters the boxes took their UIDs from before
+/// they were keyed by local part ([`per_address_counters_highest`]), which
+/// handed out UIDs no mapping row holds: a mail deleted for good takes its
+/// rows with it, and a reservation whose save then failed (a refused
+/// duplicate, a fault) keeps its UID. Mail apps saw UIDNEXT from those
+/// counters, so the box must not start below them. The seed is the
+/// value the reservation inserts, worked out before the insert meets the
+/// row already there, so these reads run with every reservation and every
+/// peek, as the mapping-row reads always have; they only count once the
+/// row is made.
 fn account_seed(user_id: &str, account: &str, sent: bool) -> Seed {
-    let local_part = account.split('@').next().unwrap_or("");
+    let local_part = account_counter_scope(account);
     let per_account_path = if sent {
         format!("Sent Messages/accounts/{local_part}")
     } else {
         format!("INBOX/accounts/{local_part}")
     };
-    mailboxes_seed(user_id, &[&per_account_path, local_part])
+    let Seed { mut highest } = mailboxes_seed(user_id, &[&per_account_path, local_part]);
+    highest.push(per_address_counters_highest(user_id, local_part, sent));
+    Seed { highest }
 }
 
-/// Per-account UID-reservation query (kind `account`, scope = address).
+/// The highest UID handed out on this side (`sent`) by the counters keyed by
+/// a whole address with this local part, one per address, as account
+/// counters were keyed before: the scopes from `<local>@` up to, not
+/// including, `<local>A`. Text keys compare by their bytes and `A` follows
+/// `@`, so those are exactly the scopes that start `<local>@`. NULL without
+/// such counters. It also finds the old counter of a folder whose name
+/// starts `<local>@`, which only starts the box higher: a gap in its UIDs.
+fn per_address_counters_highest(user_id: &str, local_part: &str, sent: bool) -> Expr {
+    let counters = schema::table("mail_uid_counters");
+    let prefix = [counters.val("user_id", user_id), counters.val("uid_kind", PER_ADDRESS_COUNTER_KIND)];
+    let range = KeyRange::within(
+        prefix,
+        Bound::included([counters.val("uid_scope", format!("{local_part}@"))]),
+        Bound::excluded([counters.val("uid_scope", format!("{local_part}A"))]),
+    );
+    let rows = Query::table("mail_uid_counters").range(range).filter(col("sent").eq(counters.val("sent", sent)));
+    scalar(rows.select("highest", max(col("last_uid"))))
+}
+
+/// Per-account UID-reservation query (kind [`ACCOUNT_COUNTER_KIND`], scope
+/// [`account_counter_scope`]).
 pub fn build_account_uid_query(user_id: &str, account: &str, sent: bool) -> Insert {
-    build_reserve_uid_query(user_id, "account", account, sent, account_seed(user_id, account, sent))
+    let scope = account_counter_scope(account);
+    build_reserve_uid_query(user_id, ACCOUNT_COUNTER_KIND, scope, sent, account_seed(user_id, account, sent))
 }
 
 /// Per-account UIDNEXT peek: the same counter row as `build_account_uid_query`.
 pub fn build_account_uid_next_query(user_id: &str, account: &str, sent: bool) -> Query {
-    build_peek_uid_next_query(user_id, "account", account, sent, account_seed(user_id, account, sent))
+    let scope = account_counter_scope(account);
+    build_peek_uid_next_query(user_id, ACCOUNT_COUNTER_KIND, scope, sent, account_seed(user_id, account, sent))
 }
 
 /// Seed for a mapped-utility sequence, shared by the reservation and the peek.
@@ -205,7 +271,8 @@ pub async fn get_domain_uid_next(user_id: &str, sent: bool) -> DbResult<i64> {
     logged("Error getting next UID", json!({}), reserve_next_uid(build_domain_uid_query(user_id, sent)).await)
 }
 
-/// Reserves the next UID of one account's sequence.
+/// Reserves the next UID of one account's sequence: the sequence of the
+/// boxes its local part names, shared by every address with that local part.
 pub async fn get_account_uid_next(user_id: &str, account: &str, sent: bool) -> DbResult<i64> {
     logged(
         "Error getting account UID next",
@@ -230,7 +297,9 @@ pub async fn get_mailbox_uid_next(user_id: &str, mailbox: &str) -> DbResult<i64>
 /// Which counter row assigns a mailbox's UIDs. One variant per reservation
 /// function (`Domain` pairs with `get_domain_uid_next`, `Account` with
 /// `get_account_uid_next`, `Mailbox` with `get_mailbox_uid_next`), so a peek
-/// can never read a row its own write path does not use.
+/// can never read a row its own write path does not use. An `Account` names
+/// an address, and reads the counter of its local part: every address with
+/// that local part, on any domain, reads the same row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UidScope {
     Domain { sent: bool },
@@ -511,6 +580,131 @@ mod tests {
             new_mail(&ann, 4, false, 500, 900, "d@one.test").await;
             assert_eq!(get_domain_uid_next(&ann, false).await.unwrap(), 12);
             assert_eq!(get_next_modseq(&ann).await.unwrap(), 44);
+        })
+    }
+
+    /// An owner's addresses that share a local part on different domains
+    /// share the boxes named after it, `INBOX/accounts/<local>` and
+    /// `Sent Messages/accounts/<local>`: they take those boxes' UIDs from one
+    /// counter, and a session on any domain reads its UIDNEXT there.
+    #[test]
+    fn addresses_sharing_a_local_part_take_their_boxes_uids_from_one_counter() {
+        test_database::run(async {
+            if !test_database::ready().await {
+                return;
+            }
+            let eve = new_user("counters-local-eve").await;
+            assert_eq!(get_account_uid_next(&eve, "me@a.test", false).await.unwrap(), 1);
+            assert_eq!(get_account_uid_next(&eve, "me@b.test", false).await.unwrap(), 2);
+            assert_eq!(get_account_uid_next(&eve, "me@a.test", false).await.unwrap(), 3);
+            for account in ["me@a.test", "me@b.test", "me@c.test"] {
+                let scope = UidScope::Account { account: account.into(), sent: false };
+                assert_eq!(get_uid_next(&eve, &scope).await.unwrap(), 4, "{account}");
+            }
+            // The sent side's box, and another local part's, count on their own.
+            assert_eq!(get_account_uid_next(&eve, "me@b.test", true).await.unwrap(), 1);
+            assert_eq!(get_account_uid_next(&eve, "me@a.test", true).await.unwrap(), 2);
+            assert_eq!(get_account_uid_next(&eve, "you@a.test", false).await.unwrap(), 1);
+        })
+    }
+
+    /// A folder the owner made comes to the counter as the IMAP side names
+    /// it, `<folder>@<domain>`. One whose name holds an `@` keeps a counter
+    /// of its own, which starts above its own mapping rows, and every
+    /// session reads it, whatever its domain: another folder's mail, or the
+    /// account box's, never moves its UIDNEXT.
+    #[test]
+    fn a_folder_whose_name_holds_an_at_keeps_a_counter_of_its_own() {
+        test_database::run(async {
+            if !test_database::ready().await {
+                return;
+            }
+            let gus = new_user("counters-folder-gus").await;
+            let mail = new_mail(&gus, 1, false, 1, 1, "alerts@a.test").await;
+            write_mailbox_uid(&gus, "alerts@github.example", &mail, 9).await.unwrap();
+            let gitlab = UidScope::Account { account: "alerts@gitlab.example@a.test".into(), sent: false };
+            assert_eq!(get_uid_next(&gus, &gitlab).await.unwrap(), 1);
+
+            assert_eq!(get_account_uid_next(&gus, "alerts@a.test", false).await.unwrap(), 1);
+            assert_eq!(get_account_uid_next(&gus, "alerts@github.example@a.test", false).await.unwrap(), 10);
+            assert_eq!(get_uid_next(&gus, &gitlab).await.unwrap(), 1);
+            let github = UidScope::Account { account: "alerts@github.example@b.test".into(), sent: false };
+            assert_eq!(get_uid_next(&gus, &github).await.unwrap(), 11);
+        })
+    }
+
+    /// A folder named after a whole address is keyed by that address, which
+    /// is the key an old counter of another box has: the account box of that
+    /// address. The folder's new counter never carries on from that one. It
+    /// starts above the folder's own UIDs and its own old counter, and the
+    /// account box above its own.
+    #[test]
+    fn a_new_counter_never_carries_on_from_an_old_one_keyed_like_it() {
+        test_database::run(async {
+            if !test_database::ready().await {
+                return;
+            }
+            let hal = new_user("counters-folder-hal").await;
+            let counters = schema::table("mail_uid_counters");
+            for (scope, last_uid) in [("alerts@mydomain.test", 3), ("alerts@mydomain.test@mydomain.test", 9)] {
+                let insert = counters.insert(&[
+                    ("user_id", hal.as_str().into()),
+                    ("uid_kind", PER_ADDRESS_COUNTER_KIND.into()),
+                    ("uid_scope", scope.into()),
+                    ("sent", false.into()),
+                    ("last_uid", last_uid.into()),
+                ]);
+                pool().insert(insert).await.unwrap();
+            }
+            let mail = new_mail(&hal, 1, false, 1, 1, "alerts@mydomain.test").await;
+            write_mailbox_uid(&hal, "alerts@mydomain.test", &mail, 9).await.unwrap();
+
+            let folder = "alerts@mydomain.test@mydomain.test";
+            let scope = UidScope::Account { account: folder.into(), sent: false };
+            assert_eq!(get_uid_next(&hal, &scope).await.unwrap(), 10);
+            assert_eq!(get_account_uid_next(&hal, folder, false).await.unwrap(), 10);
+            assert!(get_account_uid_next(&hal, "alerts@mydomain.test", false).await.unwrap() > 3);
+        })
+    }
+
+    /// A box's counter replaces the one each of its addresses had before
+    /// counters were keyed by local part, so it starts above the highest of
+    /// them: a UID they handed out is never handed out again, even where the
+    /// box's mapping rows no longer hold it.
+    #[test]
+    fn a_boxs_counter_starts_above_the_per_address_counters_it_replaces() {
+        test_database::run(async {
+            if !test_database::ready().await {
+                return;
+            }
+            let fay = new_user("counters-local-fay").await;
+            let counters = schema::table("mail_uid_counters");
+            for (scope, sent, last_uid) in [
+                ("me@a.test", false, 7),
+                ("me@b.test", false, 12),
+                ("me@b.test", true, 30),
+                // Not the box's: another local part that starts the same.
+                ("mel@a.test", false, 99),
+                ("me.x@a.test", false, 98),
+                ("Me@a.test", false, 97),
+            ] {
+                let insert = counters.insert(&[
+                    ("user_id", fay.as_str().into()),
+                    ("uid_kind", PER_ADDRESS_COUNTER_KIND.into()),
+                    ("uid_scope", scope.into()),
+                    ("sent", sent.into()),
+                    ("last_uid", last_uid.into()),
+                ]);
+                pool().insert(insert).await.unwrap();
+            }
+            let mail = new_mail(&fay, 1, false, 1, 1, "me@a.test").await;
+            write_mailbox_uid(&fay, "INBOX/accounts/me", &mail, 5).await.unwrap();
+
+            let received = UidScope::Account { account: "me@c.test".into(), sent: false };
+            assert_eq!(get_uid_next(&fay, &received).await.unwrap(), 13);
+            assert_eq!(get_account_uid_next(&fay, "me@a.test", false).await.unwrap(), 13);
+            assert_eq!(get_account_uid_next(&fay, "me@b.test", false).await.unwrap(), 14);
+            assert_eq!(get_account_uid_next(&fay, "me@a.test", true).await.unwrap(), 31);
         })
     }
 

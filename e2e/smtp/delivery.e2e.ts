@@ -157,7 +157,7 @@ describe("what one delivery stores", () => {
       { mailbox: "INBOX/accounts/inbox", uid: 1 },
     ]);
     expect(await countersOf(server, user.username)).toEqual([
-      { kind: "account", scope: user.at("inbox"), sent: false, last: 1 },
+      { kind: "account_box", scope: "inbox", sent: false, last: 1 },
       { kind: "domain", scope: "", sent: false, last: 1 },
       { kind: "modseq", scope: "", sent: false, last: 1 },
     ]);
@@ -181,8 +181,8 @@ describe("what one delivery stores", () => {
       { mailbox: "INBOX/accounts/other", uid: 1 },
     ]);
     expect(await countersOf(server, user.username)).toEqual([
-      { kind: "account", scope: user.at("inbox"), sent: false, last: 2 },
-      { kind: "account", scope: user.at("other"), sent: false, last: 1 },
+      { kind: "account_box", scope: "inbox", sent: false, last: 2 },
+      { kind: "account_box", scope: "other", sent: false, last: 1 },
       { kind: "domain", scope: "", sent: false, last: 3 },
       { kind: "modseq", scope: "", sent: false, last: 3 },
     ]);
@@ -237,7 +237,7 @@ describe("several recipients", () => {
     // NOTE: the per-address mailbox is taken from the FIRST envelope recipient
     // for every user, so the second user's copy is filed under the first
     // user's local part ("first") rather than the address it was sent to
-    // ("second"), and its UID counter is keyed by the first user's address.
+    // ("second"), and its UID counter is keyed by that local part.
     expect(await mappingsOf(server, a.mail_id)).toEqual([
       { mailbox: "INBOX", uid: 1 },
       { mailbox: "INBOX/accounts/first", uid: 1 },
@@ -247,8 +247,8 @@ describe("several recipients", () => {
       { mailbox: "INBOX/accounts/first", uid: 1 },
     ]);
     expect(await countersOf(server, two.username)).toEqual([
-      { kind: "account", scope: one.at("first"), sent: false, last: 1 },
-      { kind: "account", scope: two.at("x"), sent: false, last: 1 },
+      { kind: "account_box", scope: "first", sent: false, last: 1 },
+      { kind: "account_box", scope: "x", sent: false, last: 1 },
       { kind: "domain", scope: "", sent: false, last: 2 },
       { kind: "modseq", scope: "", sent: false, last: 2 },
     ]);
@@ -269,7 +269,7 @@ describe("several recipients", () => {
     expect(mappings.map((mapping) => mapping.mailbox)).toEqual(["INBOX", "INBOX/accounts/one"]);
     expect(mappings[0]!.uid).toBe(rows[0]!.uid_domain);
     expect(await countersOf(server, user.username)).toEqual([
-      { kind: "account", scope: user.at("one"), sent: false, last: 1 },
+      { kind: "account_box", scope: "one", sent: false, last: 1 },
       { kind: "domain", scope: "", sent: false, last: 1 },
       { kind: "modseq", scope: "", sent: false, last: 1 },
     ]);
@@ -302,7 +302,7 @@ describe("the same Message-ID again", () => {
     ]);
     // The refused copy still consumed a UID in each sequence, and a mod-sequence.
     expect(await countersOf(server, user.username)).toEqual([
-      { kind: "account", scope: user.at("inbox"), sent: false, last: 2 },
+      { kind: "account_box", scope: "inbox", sent: false, last: 2 },
       { kind: "domain", scope: "", sent: false, last: 2 },
       { kind: "modseq", scope: "", sent: false, last: 2 },
     ]);
