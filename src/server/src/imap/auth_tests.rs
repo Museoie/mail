@@ -555,6 +555,7 @@ mod domain_scoped_login {
             role,
             verified_at: None,
             sends_via: Default::default(),
+            record: None,
         }
     }
 
@@ -840,6 +841,7 @@ mod single_sign_on {
             role: DomainRole::Viewer,
             verified_at: None,
             sends_via: Default::default(),
+            record: None,
         };
         let backend = FakeBackend {
             sso: Some(sso(false)),

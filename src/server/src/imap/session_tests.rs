@@ -109,6 +109,7 @@ mod verify_credential_version {
             role,
             verified_at: None,
             sends_via: Default::default(),
+            record: None,
         }
     }
 

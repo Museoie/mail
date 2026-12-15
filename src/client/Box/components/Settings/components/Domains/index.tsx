@@ -1,5 +1,5 @@
-import { useContext, useState, KeyboardEventHandler } from "react";
-import { useMutation, useQuery } from "react-query";
+import { useContext, useEffect, useRef, useState, KeyboardEventHandler } from "react";
+import { useMutation, useQuery, useQueryClient } from "react-query";
 
 import {
   DomainEntry,
@@ -7,11 +7,12 @@ import {
   DomainsGetResponse,
   MailServersGetResponse
 } from "client/common";
-import { Context, call, queryClient, useIsOnline } from "client";
+import { Context, call, useIsOnline } from "client";
 
 import { mailRecordsOf, verificationRecordOf } from "./records";
 import RecordFields from "./RecordFields";
 import Sending from "./Sending";
+import Verification, { type RecordAnswer } from "./Verification";
 
 import "../Allowlist/index.scss";
 import "./index.scss";
@@ -27,10 +28,13 @@ type Result = { status: string; message?: string };
  */
 const Domains = () => {
   const { refreshDomains } = useContext(Context);
+  const queryClient = useQueryClient();
   const [input, setInput] = useState("");
   const [viewerInputs, setViewerInputs] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [recordAnswer, setRecordAnswer] = useState<RecordAnswer | null>(null);
+  const releasedRef = useRef<HTMLDivElement>(null);
 
   const { isOnline } = useIsOnline();
   const offlineTitle = isOnline ? undefined : "You're offline — reconnect to change your domains";
@@ -70,6 +74,7 @@ const Domains = () => {
   // Every change re-reads the list (it is small) and the domains the rest of
   // the app sends from.
   const after = (res: Result, success?: string) => {
+    setRecordAnswer(null);
     if (res.status !== "success") {
       setError(res.message || "Something went wrong. Try again.");
       setNotice(null);
@@ -102,6 +107,38 @@ const Domains = () => {
       }
     }
   );
+
+  // The answer shows under the domain's own button, which can be far down the
+  // page. A record found missing, or a domain released for it, changes the
+  // list too: it is re-read either way.
+  const checkRecord = useMutation(
+    (name: string) => call.post<DomainEntry, { name: string }>(`${queryUrl}/record/check`, { name }),
+    {
+      onMutate: () => setRecordAnswer(null),
+      onSuccess: (res, name) => {
+        const found = res.status === "success";
+        setRecordAnswer({
+          name,
+          found,
+          message: found
+            ? `${name}'s verification record is in place.`
+            : res.message || "Something went wrong. Try again."
+        });
+        queryClient.invalidateQueries(queryUrl);
+        refreshDomains?.();
+      }
+    }
+  );
+
+  // A domain the check released leaves the list with its button, so what
+  // the check said moves to the top of the page, into view.
+  const released =
+    recordAnswer && query.data && !(query.data.domains ?? []).some((d) => d.name === recordAnswer.name)
+      ? recordAnswer
+      : null;
+  useEffect(() => {
+    if (released) releasedRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [released]);
 
   const remove = useMutation(
     (name: string) => call.delete<undefined>(`${queryUrl}/${encodeURIComponent(name)}`),
@@ -150,6 +187,7 @@ const Domains = () => {
   const busy =
     add.isLoading ||
     verify.isLoading ||
+    checkRecord.isLoading ||
     remove.isLoading ||
     addViewer.isLoading ||
     removeViewer.isLoading;
@@ -193,6 +231,19 @@ const Domains = () => {
             </button>
           )}
         </div>
+        {domain.managedByServer || !domain.verification
+          ? null
+          : (
+            <Verification
+              name={domain.name}
+              verification={domain.verification}
+              answer={recordAnswer?.name === domain.name ? recordAnswer : null}
+              checking={checkRecord.isLoading && checkRecord.variables === domain.name}
+              disabled={busy || !isOnline}
+              title={offlineTitle}
+              onCheck={() => checkRecord.mutate(domain.name)}
+            />
+          )}
         {domain.managedByServer ? null : (
           <details className="domain-dns">
             <summary>Receiving</summary>
@@ -381,6 +432,11 @@ const Domains = () => {
       {notice ? (
         <div className="allowlist-status" role="status">
           {notice}
+        </div>
+      ) : null}
+      {released ? (
+        <div className="allowlist-error" role="alert" ref={releasedRef}>
+          {released.message}
         </div>
       ) : null}
 
