@@ -191,10 +191,10 @@ pub async fn check_spam_using(
 
     // Layer 3: Naive Bayes classifier (user-trained, per-user model)
     match deps.classify_email(user_id, email).await {
-        // The classifier scores P(spam) * 100, where under 50 is a ham verdict
-        // and carries no reason. Only a spam verdict contributes — otherwise a
-        // ham-leaning 49 would still push the total past the threshold when
-        // combined with other layers, flipping legitimate mail to spam.
+        // The classifier scores P(spam) * 100, where 50 or under is ham-leaning
+        // or undecided and carries no reason. Only a verdict with a reason
+        // contributes — otherwise a ham-leaning or coin-flip score would push
+        // the total past the threshold alone or when combined with other layers.
         Ok(ClassifierResult { score, reason: Some(reason) }) => {
             total_score += score as i64;
             reasons.push(reason);
@@ -357,16 +357,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn adds_a_boundary_spam_verdict_to_the_total() {
+    async fn ignores_a_coin_flip_classifier_verdict() {
         let clean_email = EmailContext {
             from_address: some("x@y.com"),
             subject: some("Hello there"),
             text: some("Hi friend, hope you are well."),
             ..Default::default()
         };
-        let reason = "Bayesian classifier: 50% spam probability (10 spam / 10 ham documents trained)";
-        let result = check(&clean_email, &base_deps(50.0, Some(reason))).await;
-        assert_eq!(result.score, 50);
+        let result = check(&clean_email, &base_deps(50.0, None)).await;
+        assert_eq!(result.score, 0);
+        assert!(!result.is_spam);
+        assert_eq!(result.flagged_by, None);
+    }
+
+    #[tokio::test]
+    async fn adds_a_boundary_spam_verdict_above_fifty() {
+        let clean_email = EmailContext {
+            from_address: some("x@y.com"),
+            subject: some("Hello there"),
+            text: some("Hi friend, hope you are well."),
+            ..Default::default()
+        };
+        let reason = "Bayesian classifier: 51% spam probability (10 spam / 10 ham documents trained)";
+        let result = check(&clean_email, &base_deps(51.0, Some(reason))).await;
+        assert_eq!(result.score, 51);
         assert!(result.is_spam);
         assert_eq!(result.flagged_by, Some(FlaggedBy::Classifier));
     }
