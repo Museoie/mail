@@ -168,7 +168,7 @@ fn account_to_box_extracts_the_local_part() {
 
 #[test]
 fn inbox_accounts_prefix_stays_in_step_with_account_to_box() {
-    use mail_server::postgres::repositories::mails::views::INBOX_ACCOUNTS_PREFIX;
+    use mail_server::database::repositories::mails::views::INBOX_ACCOUNTS_PREFIX;
 
     assert_eq!(INBOX_ACCOUNTS_PREFIX, format!("{ACCOUNTS_FOLDER}/"));
     assert!(account_to_box("user@example.com").starts_with(INBOX_ACCOUNTS_PREFIX));
