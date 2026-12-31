@@ -18,6 +18,7 @@
   --red: #f43; /* unread badges and dots */
   --orange: #f86828; /* warnings, errors, saved stars, search highlights */
   --blue: #4a90d9; /* links, focus rings, primary buttons */
+  --onBlue: #111111; /* foreground on the blue accent in dark theme */
 
   --headerHeight: 56px;
   /* Where a mail row's text starts: the unread dot's gutter. The header
@@ -50,6 +51,7 @@
     --red: #d42a1f;
     --orange: #b8430e;
     --blue: #1b63c4;
+    --onBlue: #ffffff;
   }
 }
 
@@ -69,6 +71,7 @@
   --red: #d42a1f;
   --orange: #b8430e;
   --blue: #1b63c4;
+  --onBlue: #ffffff;
 }
 
 :root[data-theme="dark"] {

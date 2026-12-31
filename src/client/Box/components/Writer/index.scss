@@ -387,6 +387,7 @@
      * blue primary the shared .writer-buttons rule gives Send. */
     button.discard {
       background-color: var(--surface);
+      color: var(--textBright);
 
       &:not(:disabled):hover {
         background-color: var(--surfaceRaised);
