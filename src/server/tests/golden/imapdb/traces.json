@@ -7151,9 +7151,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -7293,9 +7292,8 @@
      ]
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "22003"
    }
   },
   {
@@ -7319,9 +7317,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "40001"
    }
   },
   {
@@ -7352,9 +7349,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "57014"
    }
   },
   {
@@ -7529,9 +7525,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -7570,9 +7565,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -7761,9 +7755,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -7940,9 +7933,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "40001"
    }
   },
   {
@@ -7973,9 +7965,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "57014"
    }
   },
   {
@@ -8150,9 +8141,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -8191,9 +8181,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -8382,9 +8371,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -8524,9 +8512,8 @@
      ]
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "22003"
    }
   },
   {
@@ -8550,9 +8537,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "40001"
    }
   },
   {
@@ -8583,9 +8569,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "57014"
    }
   },
   {
@@ -8760,9 +8745,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -8801,9 +8785,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -8992,9 +8975,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -9171,9 +9153,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "40001"
    }
   },
   {
@@ -9204,9 +9185,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "57014"
    }
   },
   {
@@ -9381,9 +9361,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -9422,9 +9401,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -9613,9 +9591,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -9755,9 +9732,8 @@
      ]
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "22003"
    }
   },
   {
@@ -9781,9 +9757,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "40001"
    }
   },
   {
@@ -9814,9 +9789,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "57014"
    }
   },
   {
@@ -9991,9 +9965,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -10032,9 +10005,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -10223,9 +10195,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -10402,9 +10373,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "40001"
    }
   },
   {
@@ -10435,9 +10405,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "57014"
    }
   },
   {
@@ -10612,9 +10581,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -10653,9 +10621,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -10844,9 +10811,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -11046,9 +11012,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "40001"
    }
   },
   {
@@ -11085,9 +11050,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "57014"
    }
   },
   {
@@ -11262,9 +11226,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -11303,9 +11266,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -11494,9 +11456,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -11696,9 +11657,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "40001"
    }
   },
   {
@@ -11735,9 +11695,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "57014"
    }
   },
   {
@@ -11912,9 +11871,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -11953,9 +11911,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -12144,9 +12101,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -12346,9 +12302,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "40001"
    }
   },
   {
@@ -12385,9 +12340,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "57014"
    }
   },
   {
@@ -12562,9 +12516,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -12603,9 +12556,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -12794,9 +12746,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -12996,9 +12947,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "40001"
    }
   },
   {
@@ -13035,9 +12985,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "57014"
    }
   },
   {
@@ -13212,9 +13161,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -13253,9 +13201,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -13444,9 +13391,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -13646,9 +13592,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "40001"
    }
   },
   {
@@ -13685,9 +13630,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "57014"
    }
   },
   {
@@ -13862,9 +13806,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -13903,9 +13846,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -14094,9 +14036,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -14296,9 +14237,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "40001"
    }
   },
   {
@@ -14335,9 +14275,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "57014"
    }
   },
   {
@@ -14512,9 +14451,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -14553,9 +14491,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -14744,9 +14681,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -14946,9 +14882,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "40001"
    }
   },
   {
@@ -14985,9 +14920,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "57014"
    }
   },
   {
@@ -15162,9 +15096,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -15203,9 +15136,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -15394,9 +15326,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -15596,9 +15527,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "40001"
    }
   },
   {
@@ -15635,9 +15565,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "57014"
    }
   },
   {
@@ -15812,9 +15741,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -15853,9 +15781,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -15888,9 +15815,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "22P02"
    }
   },
   {
@@ -15926,9 +15852,8 @@
      "rows": []
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "22P02"
    }
   },
   {
@@ -77071,9 +76996,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -77368,9 +77292,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -77665,9 +77588,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -77962,9 +77884,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -78267,9 +78188,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -78564,9 +78484,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -78877,9 +78796,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -79198,9 +79116,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -79519,9 +79436,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -79840,9 +79756,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -80161,9 +80076,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -80482,9 +80396,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -80803,9 +80716,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -81124,9 +81036,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
@@ -81445,9 +81356,8 @@
      }
     }
    ],
-   "returned": {
-    "updated": [],
-    "failed": []
+   "threw": {
+    "code": "08006"
    }
   },
   {
